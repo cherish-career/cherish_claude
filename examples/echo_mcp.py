@@ -1,6 +1,6 @@
 from mcp.server import MCPServer
 
-server = MCPServer("lesson", instructions="echo 只回显文本，适合连接测试。")
+server = MCPServer("demo", instructions="echo 只回显文本，适合连接测试。")
 
 
 @server.tool()

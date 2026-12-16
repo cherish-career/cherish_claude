@@ -1,4 +1,4 @@
-"""Cherish Code · 可逐章验收的终端编程助手。"""
+"""Cherish Code · 终端编程助手。"""
 
 import os
 

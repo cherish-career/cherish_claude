@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cherish-code"
 version = "0.1.0"
-description = "可逐章验证的终端 Coding Agent"
+description = "支持工具审批、会话恢复和文件回退的终端编程助手"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

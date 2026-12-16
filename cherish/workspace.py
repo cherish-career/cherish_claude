@@ -120,9 +120,9 @@ class Workspace:
         if old is not None:
             old = old.replace("\r\n", "\n").replace("\n", newline)
             if not old or not text.count(old):
-                raise ValueError("没有匹配的原文")
+                raise ValueError("找不到待替换的文本")
             if not replace_all and text.count(old) != 1:
-                raise ValueError("原文不唯一，请增加上下文")
+                raise ValueError("匹配结果不唯一，请增加上下文")
             content = text.replace(old, content)
         data = content.encode(
             "utf-8-sig" if previous and previous.startswith(b"\xef\xbb\xbf") else "utf-8"

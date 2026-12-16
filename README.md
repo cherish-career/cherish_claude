@@ -1,8 +1,8 @@
 # Cherish Code
 
-一个可以在终端读代码、改文件、运行测试的编程助手。按 [labuladong「实现 Claude Code」系列](https://labuladong.online/zh/ai-coding/coding-agent/cli/) 的 22 篇组织，使用 Python、Pydantic AI 和可替换的模型接口独立实现。它不包含 Anthropic 的模型权重或 Claude Code 源码。
+Cherish Code 是一款基于 Python 和 Pydantic AI 的终端编程助手。你可以用自然语言让它读代码、修改文件和运行测试，在执行前审批操作，也可以在同一会话中回退文件改动。
 
-**从 [逐篇验收表](ACCEPTANCE.md) 开始。** 每一篇都有操作、预期结果、代码位置和独立测试编号。离线验收用测试模型驱动同一套工具和权限逻辑，实际推理交给配置的模型。
+[功能验收清单](ACCEPTANCE.md) 列出了 22 项功能的操作步骤、通过标准和对应模块。离线模式可以直接测试本地工具与权限控制，接入模型后即可使用自然语言。
 
 ## 快速上手
 
@@ -51,7 +51,7 @@ if (-not (Test-Path -LiteralPath .\.env)) { Copy-Item .\.env.example .\.env }
 .\start.cmd --demo             # 本地演示，不需要模型
 .\start.cmd -p "/status"       # 单条命令，不产生推理费用
 .\verify.cmd                   # 所有离线回归测试
-.\verify.cmd 07                # 单独检查第 7 篇
+.\verify.cmd 07                # 单独验证文件编辑
 .\verify.cmd --live            # 千问真实联调，计入 API 用量
 ```
 
@@ -90,7 +90,7 @@ python3 -m venv .venv
 | CHERISH_PROVIDER | 模型与密钥 | 用法 |
 | --- | --- | --- |
 | `qwen` | `CHERISH_MODEL`、`DASHSCOPE_API_KEY` | 示例使用百炼中国内地官方兼容端点 |
-| `deepseek` | `deepseek-flash`、`DEEPSEEK_API_KEY` 或 `API_KEY` | 教程使用的模型系列 |
+| `deepseek` | `deepseek-flash`、`DEEPSEEK_API_KEY` 或 `API_KEY` | 默认连接 DeepSeek API |
 | `openai` | 自定模型名、`OPENAI_API_KEY` | Chat Completions，使用兼容服务时设置 `CHERISH_BASE_URL` |
 | `anthropic` | 自定 Claude 模型名、`ANTHROPIC_API_KEY` | 使用 Anthropic SDK |
 | `local` | 已部署的本地模型名，可选 `CHERISH_LOCAL_KEY` | 默认连接 `http://127.0.0.1:11434/v1` |
@@ -128,5 +128,3 @@ python3 -m venv .venv
 ## 代码入口
 
 `main.py` → `cherish/cli.py` → `runtime.py` 的 `Agent.iter` → `models.py` 的请求记录和重试 → `permissions.py` 的工具审批 Hook → `tools.py`。文件读写和检查点分别由 `workspace.py`、`storage.py` 实现。后台调度见 `jobs.py`，MCP、技能和记忆见 `extensions.py`。
-
-测试及手动验收步骤详见 [ACCEPTANCE.md](ACCEPTANCE.md)。项目按公开可见的教程目标独立编写，部分页面只展示导言或小节目录。接口细节以本项目代码和验收表为准。

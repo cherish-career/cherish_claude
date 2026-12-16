@@ -1,4 +1,4 @@
-"""The leading test number matches the 22 lessons and ACCEPTANCE.md."""
+"""Feature checks numbered 01 to 22 in ACCEPTANCE.md."""
 
 import asyncio
 import io

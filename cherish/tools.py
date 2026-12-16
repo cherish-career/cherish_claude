@@ -63,7 +63,7 @@ def build_tools(app):
         return app.ws.write(path, content)
 
     async def edit_file(path: str, old_string: str, new_string: str, replace_all: bool = False):
-        """将唯一的原文片段替换成新文本。不含行号。批量替换需显式 replace_all。"""
+        """将唯一匹配的文本替换为新内容。不含行号。批量替换需显式 replace_all。"""
         if is_plan(path):
             before = await read_file(path)
             if (
@@ -72,7 +72,7 @@ def build_tools(app):
                 or before.count(old_string) > 1
                 and not replace_all
             ):
-                raise ValueError("请提供能唯一定位计划段落的原文")
+                raise ValueError("请提供能唯一定位计划段落的文本")
             return await write_file(path, before.replace(old_string, new_string))
         return app.ws.write(path, new_string, old_string, replace_all)
 
