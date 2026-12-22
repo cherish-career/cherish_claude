@@ -19,7 +19,6 @@ def setting(name: str, default: str = "") -> str:
 
 
 MODEL_NAME = setting("CHERISH_MODEL", "qwen3.8-flash")
-REVIEW_MODEL = setting("CHERISH_REVIEW_MODEL", "qwen3.7-plus")
 
 
 class ConfigurationError(ValueError):

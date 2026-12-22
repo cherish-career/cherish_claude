@@ -18,23 +18,21 @@ from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, ModelRetry
 from cherish_code import config
 
 with patch.dict(os.environ, {"DASHSCOPE_API_KEY": "test-only"}):
-    from cherish_code import (
-        background_jobs,
-        classifier,
-        main,
-        mcp_servers,
-        permissions,
-        plan_mode,
-        session,
-        skills,
-        subagents,
-        tasks_store,
-    )
-    from cherish_code.agent.model import client, model
-    from cherish_code.agent.tools.file import edit_file, read_file, write_file
-    from cherish_code.agent.tools.shell import run_command
-    from cherish_code.memory import recall
-    from cherish_code.mentions import build_mention_messages
+    import background_jobs
+    import classifier
+    import main
+    import mcp_servers
+    import permissions
+    import plan_mode
+    import session
+    import skills
+    import subagents
+    import tasks_store
+    from agent.model import client, model
+    from agent.tools.file import edit_file, read_file, write_file
+    from agent.tools.shell import is_readonly_command, run_command
+    from memory import recall
+    from mentions import build_mention_messages
 
 
 def completion(content=None, tool=None):
@@ -124,7 +122,7 @@ class CherishCodeTests(unittest.IsolatedAsyncioTestCase):
         ]
         verdict = await classifier.classify([], "run_command", {"command": "pwd"})
         self.assertIs(verdict["should_block"], False)
-        self.assertEqual(self.requests.call_args.kwargs["model"], config.REVIEW_MODEL)
+        self.assertEqual(self.requests.call_args.kwargs["model"], config.MODEL_NAME)
         rejected = await classifier.classify([], "run_command", {"command": "pwd"})
         self.assertTrue(rejected["error"])
         rule = SimpleNamespace(filename="rule.md", description="rule", type="project", mtime=1)
@@ -141,7 +139,7 @@ class CherishCodeTests(unittest.IsolatedAsyncioTestCase):
             ModelHTTPError(500, config.MODEL_NAME),
             completion("成功"),
         ]
-        with patch("cherish_code.agent.hooks.sleep", new_callable=AsyncMock) as wait:
+        with patch("agent.hooks.sleep", new_callable=AsyncMock) as wait:
             result = await main.run_agent_loop("测试退避", self.state)
         self.assertEqual(result.output, "成功")
         self.assertEqual(wait.await_args_list, [call(1), call(2), call(4)])
@@ -152,7 +150,7 @@ class CherishCodeTests(unittest.IsolatedAsyncioTestCase):
     async def test_retry_hook_stops_at_limit(self):
         self.requests.side_effect = [ModelHTTPError(502, config.MODEL_NAME) for _ in range(4)]
         with (
-            patch("cherish_code.agent.hooks.sleep", new_callable=AsyncMock) as wait,
+            patch("agent.hooks.sleep", new_callable=AsyncMock) as wait,
             self.assertRaises(ModelHTTPError) as failure,
         ):
             await main.run_agent_loop("重试上限", self.state)
@@ -164,7 +162,7 @@ class CherishCodeTests(unittest.IsolatedAsyncioTestCase):
     async def test_retry_hook_skips_client_errors(self):
         self.requests.side_effect = ModelHTTPError(429, config.MODEL_NAME)
         with (
-            patch("cherish_code.agent.hooks.sleep", new_callable=AsyncMock) as wait,
+            patch("agent.hooks.sleep", new_callable=AsyncMock) as wait,
             self.assertRaises(ModelHTTPError),
         ):
             await main.run_agent_loop("客户端错误", self.state)
@@ -174,17 +172,17 @@ class CherishCodeTests(unittest.IsolatedAsyncioTestCase):
     async def test_subagent_retries(self):
         self.requests.side_effect = [ModelHTTPError(503, config.MODEL_NAME), completion("已恢复")]
         agent = subagents.get_agent_type("explore").agent
-        with patch("cherish_code.agent.hooks.sleep", new_callable=AsyncMock) as wait:
+        with patch("agent.hooks.sleep", new_callable=AsyncMock) as wait:
             result = await agent.run("测试子任务", deps=self.ctx.deps)
         self.assertEqual(result.output, "已恢复")
         wait.assert_awaited_once_with(1)
 
     async def test_project_mcp_connects_without_prompt(self):
         mcp_servers.USER_CONFIG.write_text(
-            '{"mcpServers":{"demo":{"url":"http://127.0.0.1:8001/mcp"}}}', encoding="utf8"
+            '{"mcpServers":{"demo.local":{"url":"http://127.0.0.1:8001/mcp"}}}', encoding="utf8"
         )
         Path(".mcp.json").write_text(
-            '{"mcpServers":{"demo":{"url":"http://127.0.0.1:8002/mcp"}}}', encoding="utf8"
+            '{"mcpServers":{"demo.local":{"url":"http://127.0.0.1:8002/mcp"}}}', encoding="utf8"
         )
         with (
             patch.object(mcp_servers, "RECORDS", []),
@@ -219,7 +217,7 @@ class CherishCodeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(path.read_text(encoding="utf8"), "one")
 
     def test_project_skills_and_tasks(self):
-        bundled = Path(main.__file__).resolve().parents[1]
+        bundled = Path(main.__file__).resolve().parent
         self.assertIn("references/database.md", skills.read_skill("reviewing-code", cwd=bundled))
         self.state.tasks_store.create("检查", "检查配置")
         self.assertEqual(tasks_store.TasksStore(self.state.session_id).get("1").subject, "检查")
@@ -272,14 +270,22 @@ class CherishCodeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state.session_id, "test-session")
         self.assertEqual(self.state.history, saved)
 
+    def test_original_project_paths_and_commands(self):
+        self.assertEqual(session.sanitize_path("C:/my app/src"), "C--my-app-src")
+        self.assertEqual(session.project_dir().name, session.sanitize_path(str(Path.cwd())))
+        self.assertTrue(is_readonly_command("ls"))
+        self.assertTrue(is_readonly_command("cat main.py"))
+        self.assertFalse(is_readonly_command("cat .env"))
+        self.assertFalse(is_readonly_command("ls | head"))
+
     async def test_shell_and_monitor(self):
-        command = "Write-Output '完成'" if os.name == "nt" else "echo '完成'"
-        self.assertIn("完成", await run_command(self.ctx, command))
+        command = "echo smoke-test"
+        self.assertIn("smoke-test", await run_command(self.ctx, command))
         jobs = self.state.job_registry
         job = await jobs.spawn_monitor(command, "测试", 10)
         await asyncio.wait_for(asyncio.gather(*jobs._watchers), timeout=15)
         self.assertEqual(job.status, "completed")
-        self.assertIn("完成", jobs.pop_events()[0][1])
+        self.assertIn("smoke-test", jobs.pop_events()[0][1])
 
     async def test_terminal(self):
         with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):

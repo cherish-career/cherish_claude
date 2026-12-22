@@ -4,7 +4,7 @@ import argparse
 import asyncio
 import sys
 
-from .config import MODEL_NAME, REVIEW_MODEL, ConfigurationError
+from .config import MODEL_NAME, ConfigurationError
 
 
 def main() -> int:
@@ -12,10 +12,10 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="检查本地配置与依赖，不发送模型请求")
     args = parser.parse_args()
     try:
-        from .main import main as run
+        from main import main as run
 
         if args.check:
-            print(f"Cherish Code · 已加载千问密钥 · 主模型 {MODEL_NAME} · 审查模型 {REVIEW_MODEL}")
+            print(f"Cherish Code · 已加载千问密钥 · 模型 {MODEL_NAME}")
             return 0
         asyncio.run(run())
     except ConfigurationError as error:

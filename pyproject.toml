@@ -19,8 +19,16 @@ cherish = "cherish_code.cli:main"
 [project.urls]
 Repository = "https://github.com/cherish-career/cherish_claude"
 
+[tool.setuptools]
+py-modules = [
+    "background_jobs", "btw", "classifier", "compact", "file_history",
+    "fork", "images", "main", "mcp_servers", "mentions",
+    "permissions", "plan_mode", "session", "skills", "subagents",
+    "tasks_store",
+]
+
 [tool.setuptools.packages.find]
-include = ["cherish_code*"]
+include = ["agent", "agent.tools", "memory", "ui", "cherish_code"]
 
 [tool.ruff]
 line-length = 105

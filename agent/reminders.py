@@ -1,0 +1,117 @@
+"""
+system-reminder 正文构造。真正的注入在 agent/hooks.py 里挂 hook。
+"""
+from html import escape as escape_xml
+
+from rich.markup import escape
+
+from background_jobs import JobRegistry
+from tasks_store import TasksStore
+from ui.render import console
+
+from .file_state import ReadFileState
+
+
+def _wrap(lines: list[str]) -> str:
+    # 所有 reminder 正文都包在 <system-reminder>...</system-reminder> 标签里，集中一处避免分散重复
+    return f"<system-reminder>\n{chr(10).join(lines)}\n</system-reminder>"
+
+
+def build_reminder_text(state: ReadFileState) -> str | None:
+    """
+    根据当前会话状态拼出提醒正文；没什么值得提醒的就返回 None。
+    """
+    stale = state.stale_paths()
+    if not stale:
+        return None
+    lines = [
+        "以下文件在你读取之后被外部修改过，你 context 里的内容可能已过时，编辑前请重新用 read_file 读取：",
+    ]
+    lines += [f"- {path}" for path in stale]
+    return _wrap(lines)
+
+
+def build_task_reminder_text(store: TasksStore) -> str:
+    """
+    拼出 task 提醒的正文：一段温和的提醒 + 当前 task 列表。列表直接从 store 读，所以这条提醒同时承担了"把磁盘状态反向推回 prompt"的作用，模型不必主动 task_list。
+
+    开头那句话同时被 hooks.py 用来扫历史识别"上一条已经是 reminder"，保持稳定不要改。
+    """
+    tasks = store.list()
+    lines = [
+        "task 工具最近没有被使用。如果你正在处理的工作适合用 task 跟踪进度，建议用 task_create 新建 task，用 task_update 维护状态（开工时切 in_progress，做完切 completed）；如果列表里有过时的 task，也可以顺手清理掉。只在与当前工作相关时再用这些工具。这只是一句友好的提醒——和当前工作无关的话忽略即可。",
+    ]
+    if tasks:
+        lines.append("")
+        lines.append("现存的 task 列表：")
+        lines.append("")
+        for t in tasks:
+            lines.append(f"#{t.id}. [{t.status}] {t.subject}")
+    return _wrap(lines)
+
+
+def build_job_reminder_text(registry: JobRegistry | None) -> str | None:
+    """
+    把「已结束但还没通知」的后台 job 拼成 <task-notification> 通知；没有新完成的就返回 None。
+    """
+    if registry is None:
+        return None
+    jobs = registry.pop_unnotified()
+    if not jobs:
+        return None
+    blocks = []
+    for job in jobs:
+        # 通知模型的同时，也给用户打一行完成提示
+        color = "green" if job.status == "completed" else "red"
+        console.print(f"[{color}]●[/] {escape(job.summary())}\n")
+        summary = f"{job.summary()}，可用 read_file 读输出文件"
+        # agent 型 job 会填 result（最终报告），直接随通知附上，主 agent 不必再读日志
+        result = f"<result>{job.result}</result>\n" if job.result else ""
+        blocks.append(
+            "<task-notification>\n"
+            f"<task-id>{job.id}</task-id>\n"
+            f"<task-type>{job.kind}</task-type>\n"
+            f"<output-file>{job.log_path}</output-file>\n"
+            f"<status>{job.status}</status>\n"
+            f"<summary>{summary}</summary>\n"
+            f"{result}"
+            "</task-notification>"
+        )
+    return "\n\n".join(blocks)
+
+
+def build_monitor_event_text(registry: JobRegistry | None) -> str | None:
+    """
+    把各 monitor 自上次以来攒下的事件行拼成 <monitor-event> 通知；没有新事件就返回 None。
+    """
+    if registry is None:
+        return None
+    popped = registry.pop_events()
+    if not popped:
+        return None
+    blocks = []
+    for job, events, dropped in popped:
+        notice = f"monitor「{escape(job.description)}」{len(events)} 条新事件"
+        if dropped:
+            notice += f"（另有 {dropped} 条被省略）"
+        console.print(f"[cyan]●[/] {notice}\n")
+        omitted = f"<dropped>另有 {dropped} 条事件因为输出过快被省略，需要的话用更精确的过滤条件重新挂载</dropped>\n" if dropped else ""
+        description = escape_xml(job.description, quote=False)
+        event_text = escape_xml(chr(10).join(events), quote=False)
+        blocks.append(
+            "<monitor-event>\n"
+            f"<task-id>{job.id}</task-id>\n"
+            f"<description>{description}</description>\n"
+            f"<events>\n{event_text}\n</events>\n"
+            f"{omitted}"
+            "</monitor-event>"
+        )
+    return "\n\n".join(blocks)
+
+
+def build_job_notifications(registry: JobRegistry | None) -> str | None:
+    """
+    job 注册表对外的唯一通知出口：完成的 job 加上 monitor 事件，两条投递通道都只问这一个函数。
+    """
+    parts = [build_job_reminder_text(registry), build_monitor_event_text(registry)]
+    return "\n\n".join(p for p in parts if p) or None
