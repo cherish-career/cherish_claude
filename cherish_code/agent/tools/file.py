@@ -99,7 +99,7 @@ def read_file(
     record = state.get(path)
     if record is not None and record.get("offset") == offset and record["limit"] == limit:
         try:
-            if os.path.getmtime(path) == record["timestamp"]:
+            if os.path.getmtime(path) <= record["timestamp"]:
                 return "文件内容没有变化，请参考上次 read_file 的结果，不必重复读取"
         except FileNotFoundError:
             pass
@@ -150,21 +150,22 @@ def edit_file(
         current_mtime = os.path.getmtime(path)
     except FileNotFoundError:
         raise ModelRetry(f"{path} 已不存在，无法编辑")
-    if current_mtime != record["timestamp"]:
+    if current_mtime > record["timestamp"]:
         raise ModelRetry(f"{path} 在你读取之后被改动过，请重新 read_file 拿到最新内容再编辑")
 
-    # 分段读取时也要检查全文。否则可能误改切片之前的另一个匹配项。
-    if not old_string or old_string not in record["content"]:
-        raise ModelRetry("请先读取待修改的原文，old_string 不能为空")
-    with open(path, "r", encoding="utf-8") as f:
-        content = f.read()
-    count = content.count(old_string)
+    # 4. 只在上次读取的快照中检查匹配次数。
+    snapshot = record["content"]
+    count = snapshot.count(old_string)
     if count == 0:
-        raise ModelRetry("文件内容已变化，请重新读取")
+        raise ModelRetry("old_string 在文件里找不到，请对照 read_file 的输出确认原文")
     if count > 1 and not replace_all:
         raise ModelRetry(
             f"old_string 在文件里出现了 {count} 次，请补充上下文让它唯一，或传 replace_all=true 全部替换"
         )
+
+    # 5. 校验通过后，读取磁盘上的完整内容再进行替换。
+    with open(path, "r", encoding="utf-8") as f:
+        content = f.read()
 
     # 6. 朴素的字符串替换，终端里红绿 diff 只是展示，真正写盘的是替换后的完整内容
     if replace_all:
@@ -197,7 +198,7 @@ def write_file(ctx: RunContext[AgentDeps], path: str, content: str) -> str:
         record = state.get(path)
         if record is None:
             raise ModelRetry(f"{path} 已存在，覆盖前请先用 read_file 读一遍，确认不会误删内容")
-        if os.path.getmtime(path) != record["timestamp"]:
+        if os.path.getmtime(path) > record["timestamp"]:
             raise ModelRetry(f"{path} 在你读取之后被改动过，请重新 read_file 再覆盖")
     # 写盘之前把改动前的状态备份进文件检查点
     if ctx.deps.file_history:

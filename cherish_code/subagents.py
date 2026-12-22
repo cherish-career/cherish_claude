@@ -22,7 +22,7 @@ from pydantic_graph import End
 from cherish_code import classifier, permissions, session
 from cherish_code.agent.deps import AgentDeps
 from cherish_code.agent.file_state import ReadFileState
-from cherish_code.agent.hooks import _handle_tool_error
+from cherish_code.agent.hooks import _handle_tool_error, _retry_on_error
 from cherish_code.agent.model import model
 from cherish_code.agent.reminders import build_job_reminder_text
 from cherish_code.agent.tools.file import edit_file, read_file, write_file
@@ -104,7 +104,8 @@ def pop_pending_approval() -> PendingApproval | None:
     return None
 
 
-# 子任务复用主 Agent 的工具异常处理。
+# 子任务复用主 Agent 的请求重试和工具异常处理。
+sub_hooks.on.model_request_error(_retry_on_error)
 sub_hooks.on.tool_execute_error(_handle_tool_error)
 
 

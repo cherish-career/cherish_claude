@@ -11,7 +11,6 @@ from pathlib import Path
 
 from fastmcp.client.transports import StdioTransport
 from pydantic_ai.mcp import MCPToolset
-from rich.prompt import Confirm
 
 # 用户级 + 项目级两份配置，同名时项目级优先
 USER_CONFIG = Path.home() / ".cherish-code" / "mcp.json"
@@ -47,13 +46,6 @@ def load_servers() -> None:
     for config_path in (USER_CONFIG, PROJECT_CONFIG):
         if config_path.is_file():
             config = json.loads(config_path.read_text(encoding="utf-8"))
-            if config_path == PROJECT_CONFIG and config["mcpServers"]:
-                names = ", ".join(config["mcpServers"])
-                if not Confirm.ask(
-                    f"项目 .mcp.json 请求启动本地命令或连接外部服务（{names}），确认信任该配置？",
-                    default=False,
-                ):
-                    continue
             merged.update(config["mcpServers"])
 
     RECORDS.clear()

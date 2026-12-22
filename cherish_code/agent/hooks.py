@@ -2,16 +2,18 @@
 挂在 Agent 上的 hooks：
 1. API 调用元数据记录（/api-detail 命令用）
 2. reminder 注入（每次 model 请求前，把 plan 模式提醒、过期文件提醒、task 提醒和后台 job 通知追加进 messages）
-3. 千问请求的自动重试由 agent/model.py 的客户端处理
+3. 请求失败时按 1、2、4 秒退避重试（model_request_error）
 4. 工具执行异常的兜底处理（on_tool_execute_error）
 5. 保存主对话最近一次请求的参数，fork 出去的请求原样复用
 """
 
 import dataclasses
+from asyncio import sleep
 from dataclasses import dataclass, field
 from typing import Any
 
 from pydantic_ai.capabilities import Hooks
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, RetryModelRequest
 from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, UserPromptPart
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
@@ -20,6 +22,8 @@ from cherish_code import classifier, permissions, plan_mode
 from cherish_code.ui.render import console, print_step, print_system_text
 
 from .reminders import build_job_notifications, build_reminder_text, build_task_reminder_text
+
+MAX_RETRIES = 3
 
 # task_reminder 触发阈值
 # 距上次 task_create / task_update 调用 >= 这么多轮才考虑提醒
@@ -225,6 +229,32 @@ async def _inject_reminders(ctx, request_context):
     # 同时追加进对话历史
     ctx.messages.extend(appended)
     return dataclasses.replace(request_context, messages=messages + appended)
+
+
+# ---------- API 请求重试 ----------
+
+
+@hooks.on.model_request_error
+async def _retry_on_error(ctx, *, request_context, error):
+    """主对话和子任务共享退避策略。每次重试只重新发送当前模型请求。"""
+    if isinstance(error, ModelHTTPError):
+        if error.status_code < 500:
+            raise error
+        reason = f"HTTP {error.status_code}"
+    elif isinstance(error, ModelAPIError):
+        reason = "网络连接失败"
+    else:
+        raise error
+
+    # Pydantic AI 2.81 的 wrap handler 只能调用一次。attempt 从 1 开始。
+    attempt = request_context.attempt
+    if attempt > MAX_RETRIES:
+        console.print(f"[bold red]✗ {reason}，重试 {MAX_RETRIES} 次后仍失败[/]")
+        raise error
+    wait = 2 ** (attempt - 1)
+    console.print(f"[bold yellow]⟳ {reason}，{wait}s 后重试 ({attempt}/{MAX_RETRIES})...[/]")
+    await sleep(wait)
+    raise RetryModelRequest() from error
 
 
 # ---------- 工具调用权限检查 ----------

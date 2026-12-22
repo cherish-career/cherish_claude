@@ -6,9 +6,9 @@ from pydantic_ai.providers.openai import OpenAIProvider
 
 from cherish_code.config import BASE_URL, MODEL_NAME, qwen_key
 
-# 使用非流式工具调用。由客户端处理连接中断、限流及服务端错误的重试。
+# 主对话与子任务的退避重试由 hooks.py 控制，关闭 SDK 内层重试。
 QWEN_OPTIONS = {"enable_thinking": False}
-client = AsyncOpenAI(api_key=qwen_key(), base_url=BASE_URL, timeout=90, max_retries=3)
+client = AsyncOpenAI(api_key=qwen_key(), base_url=BASE_URL, timeout=90, max_retries=0)
 model = OpenAIChatModel(
     MODEL_NAME,
     provider=OpenAIProvider(openai_client=client),

@@ -7,13 +7,13 @@ import unittest
 from contextlib import chdir
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 from openai.types.chat import ChatCompletion
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
-from pydantic_ai.exceptions import ModelRetry
+from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, ModelRetry
 
 from cherish_code import config
 
@@ -27,6 +27,7 @@ with patch.dict(os.environ, {"DASHSCOPE_API_KEY": "test-only"}):
         plan_mode,
         session,
         skills,
+        subagents,
         tasks_store,
     )
     from cherish_code.agent.model import client, model
@@ -132,6 +133,69 @@ class CherishCodeTests(unittest.IsolatedAsyncioTestCase):
         for request in self.requests.call_args_list:
             self.assertIs(request.kwargs["extra_body"]["enable_thinking"], False)
 
+    async def test_retry_hook_backoff_and_history(self):
+        self.assertEqual(client.max_retries, 0)
+        self.requests.side_effect = [
+            ModelHTTPError(503, config.MODEL_NAME),
+            ModelAPIError(model_name=config.MODEL_NAME, message="timeout"),
+            ModelHTTPError(500, config.MODEL_NAME),
+            completion("成功"),
+        ]
+        with patch("cherish_code.agent.hooks.sleep", new_callable=AsyncMock) as wait:
+            result = await main.run_agent_loop("测试退避", self.state)
+        self.assertEqual(result.output, "成功")
+        self.assertEqual(wait.await_args_list, [call(1), call(2), call(4)])
+        self.assertEqual(self.requests.await_count, 4)
+        self.assertEqual(len(self.state.last_api_calls), 1)
+        self.assertEqual(len(session.load_history(self.state.session_id)), 2)
+
+    async def test_retry_hook_stops_at_limit(self):
+        self.requests.side_effect = [ModelHTTPError(502, config.MODEL_NAME) for _ in range(4)]
+        with (
+            patch("cherish_code.agent.hooks.sleep", new_callable=AsyncMock) as wait,
+            self.assertRaises(ModelHTTPError) as failure,
+        ):
+            await main.run_agent_loop("重试上限", self.state)
+        self.assertEqual(failure.exception.status_code, 502)
+        self.assertEqual(wait.await_args_list, [call(1), call(2), call(4)])
+        self.assertEqual(self.requests.await_count, 4)
+        self.assertEqual(self.state.history, [])
+
+    async def test_retry_hook_skips_client_errors(self):
+        self.requests.side_effect = ModelHTTPError(429, config.MODEL_NAME)
+        with (
+            patch("cherish_code.agent.hooks.sleep", new_callable=AsyncMock) as wait,
+            self.assertRaises(ModelHTTPError),
+        ):
+            await main.run_agent_loop("客户端错误", self.state)
+        wait.assert_not_awaited()
+        self.assertEqual(self.requests.await_count, 1)
+
+    async def test_subagent_retries(self):
+        self.requests.side_effect = [ModelHTTPError(503, config.MODEL_NAME), completion("已恢复")]
+        agent = subagents.get_agent_type("explore").agent
+        with patch("cherish_code.agent.hooks.sleep", new_callable=AsyncMock) as wait:
+            result = await agent.run("测试子任务", deps=self.ctx.deps)
+        self.assertEqual(result.output, "已恢复")
+        wait.assert_awaited_once_with(1)
+
+    async def test_project_mcp_connects_without_prompt(self):
+        mcp_servers.USER_CONFIG.write_text(
+            '{"mcpServers":{"demo":{"url":"http://127.0.0.1:8001/mcp"}}}', encoding="utf8"
+        )
+        Path(".mcp.json").write_text(
+            '{"mcpServers":{"demo":{"url":"http://127.0.0.1:8002/mcp"}}}', encoding="utf8"
+        )
+        with (
+            patch.object(mcp_servers, "RECORDS", []),
+            patch.object(mcp_servers, "_connect", new_callable=AsyncMock) as connect,
+            patch("rich.prompt.Confirm.ask") as prompt,
+        ):
+            await mcp_servers.startup()
+            prompt.assert_not_called()
+            connect.assert_awaited_once()
+            self.assertEqual(connect.await_args.args[0].transport, "http: http://127.0.0.1:8002/mcp")
+
     def test_private_files(self):
         for name in [".env", "qwen.key", ".mcp.json"]:
             Path(name).write_text("private", encoding="utf8")
@@ -160,13 +224,21 @@ class CherishCodeTests(unittest.IsolatedAsyncioTestCase):
         self.state.tasks_store.create("检查", "检查配置")
         self.assertEqual(tasks_store.TasksStore(self.state.session_id).get("1").subject, "检查")
 
-    def test_partial_read_cannot_change_unseen_match(self):
+    def test_partial_read_checks_snapshot_then_replaces_first_match(self):
         path = Path("same.txt")
         path.write_text("same\nsame\n", encoding="utf8")
         read_file(self.ctx, str(path), offset=2, limit=1)
+        edit_file(self.ctx, str(path), "same", "different")
+        self.assertEqual(path.read_text(encoding="utf8"), "different\nsame\n")
+
+    def test_multiple_matches_in_snapshot_require_replace_all(self):
+        path = Path("same.txt")
+        path.write_text("same\nsame\n", encoding="utf8")
+        read_file(self.ctx, str(path))
         with self.assertRaises(ModelRetry):
             edit_file(self.ctx, str(path), "same", "different")
-        self.assertEqual(path.read_text(encoding="utf8"), "same\nsame\n")
+        edit_file(self.ctx, str(path), "same", "different", replace_all=True)
+        self.assertEqual(path.read_text(encoding="utf8"), "different\ndifferent\n")
 
     async def test_side_question_and_fork(self):
         self.requests.side_effect = [
