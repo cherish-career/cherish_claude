@@ -1,1 +1,0 @@
-{"mcpServers":{"demo":{"command":"python","args":["examples/echo_mcp.py"]}}}

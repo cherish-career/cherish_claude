@@ -1,0 +1,133 @@
+"""
+会话持久化：把对话历史写成 jsonl 文件，支持扫描和恢复历史会话。
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+from pydantic_ai.messages import ModelMessagesTypeAdapter
+from pydantic_core import to_jsonable_python
+
+# 所有会话记录的根目录
+STORAGE_ROOT = Path.home() / ".cherish-code" / "projects"
+
+
+def project_dir() -> Path:
+    """用完整路径摘要隔离项目，避免中文路径归一化为相同的目录名。"""
+    root = os.path.normcase(str(Path.cwd()))
+    return STORAGE_ROOT / hashlib.sha256(os.fsencode(root)).hexdigest()[:24]
+
+
+def new_session_id() -> str:
+    return str(uuid.uuid4())
+
+
+def session_file(session_id: str) -> Path:
+    return project_dir() / f"{session_id}.jsonl"
+
+
+def append_messages(session_id: str, messages) -> None:
+    """
+    把本轮新增的消息追加到会话文件末尾，一行一条。
+    """
+    _append_jsonl(session_file(session_id), messages)
+
+
+def subagent_file(session_id: str, job_id: str) -> Path:
+    """
+    某个 sub agent 的对话记录文件，放在以主会话 ID 命名的目录下的 subagents/ 里。
+    """
+    return project_dir() / session_id / "subagents" / f"agent-{job_id}.jsonl"
+
+
+def append_subagent_messages(session_id: str, job_id: str, messages) -> None:
+    _append_jsonl(subagent_file(session_id, job_id), messages)
+
+
+def write_subagent_meta(session_id: str, job_id: str, meta: dict) -> None:
+    """
+    把 sub agent 的类型和任务描述存进对话记录旁边的 .meta.json，光看对话记录看不出它是哪种 agent。
+    """
+    path = subagent_file(session_id, job_id).with_suffix(".meta.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+
+def _append_jsonl(path: Path, messages) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.writelines(json.dumps(to_jsonable_python(msg), ensure_ascii=False) + "\n" for msg in messages)
+
+
+def rewrite_messages(session_id: str, messages) -> None:
+    """
+    用内存里的对话历史整体重写会话文件，/rewind 截断对话后用它落盘。
+    全量重写以内存为准，不依赖磁盘行数和内存条目一一对应。
+    """
+    path = session_file(session_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.writelines(json.dumps(to_jsonable_python(msg), ensure_ascii=False) + "\n" for msg in messages)
+
+
+def archive_session(session_id: str) -> Path:
+    """
+    压缩重写会话文件之前先存档：把当前会话文件拷贝进 compact-history/ 子目录，返回存档路径。
+    存档保留了压缩前的完整对话记录，摘要不够用时模型可以回头读它。
+    放子目录是为了避开 list_sessions() 的 *.jsonl 扫描，存档不会出现在 /resume 列表里。
+    """
+    archive_dir = project_dir() / "compact-history"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    path = archive_dir / f"{session_id}-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
+    shutil.copy2(session_file(session_id), path)
+    return path
+
+
+def load_history(session_id: str) -> list:
+    """
+    读取整个会话文件，把每行 JSON 还原成 SDK 的消息对象列表。
+    从 JSON 文本直接解析，不要先 json.loads：只有走 JSON 这条路，工具返回里的图片才能还原成图片而不是普通字典。
+    """
+    lines = session_file(session_id).read_text(encoding="utf-8").splitlines()
+    return ModelMessagesTypeAdapter.validate_json("[" + ",".join(lines) + "]")
+
+
+def first_prompt(path: Path) -> str:
+    """
+    从文件开头找到首条真正的用户输入，作为这个会话的摘要。
+    召回的记忆、@ 引用、job 通知可能排在它前面，所以要跳过 system-reminder / task-notification / monitor-event 内容，必要时多读几行。
+    """
+    with open(path, encoding="utf-8") as f:
+        for _ in range(20):
+            line = f.readline()
+            if not line:
+                break
+            msg = json.loads(line)
+            for part in msg.get("parts", []):
+                if part.get("part_kind") != "user-prompt":
+                    continue
+                content = str(part.get("content", ""))
+                if content.startswith(("<system-reminder>", "<task-notification>", "<monitor-event>")):
+                    continue
+                return content
+    return "(空会话)"
+
+
+def list_sessions() -> list:
+    """
+    扫描当前项目的所有会话文件，按修改时间从新到旧返回
+    (session_id, 修改时间, 首条用户输入) 列表。
+    """
+    if not project_dir().exists():
+        return []
+    files = sorted(
+        project_dir().glob("*.jsonl"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    return [(p.stem, datetime.fromtimestamp(p.stat().st_mtime), first_prompt(p)) for p in files]
