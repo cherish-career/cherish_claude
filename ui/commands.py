@@ -215,7 +215,7 @@ def _print_file_op(part) -> bool:
             if block:
                 console.print(block)
         return True
-    if kind == "tool-return" and part.tool_name == "read_file":
+    if kind == "tool-return" and part.tool_name == "read_file" and part.outcome != "retried":
         # read_file 的返回已经是带行号的内容，按行截断预览
         console.print("[magenta]✔ tool_return[/]")
         console.print(Padding("[magenta dim]read_file[/]", (0, 0, 0, 2)))

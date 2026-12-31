@@ -4,16 +4,19 @@ import asyncio
 import os
 import tempfile
 import unittest
-from contextlib import chdir
+from contextlib import chdir, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
 
-from openai.types.chat import ChatCompletion
+from openai import AsyncStream
+from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError, ModelRetry
+from pydantic_ai.models.function import FunctionModel
 
 from cherish_code import config
 
@@ -35,28 +38,47 @@ with patch.dict(os.environ, {"DASHSCOPE_API_KEY": "test-only"}):
     from mentions import build_mention_messages
 
 
-def completion(content=None, tool=None):
+RESPONSE = {"id": "test", "created": 1, "model": config.MODEL_NAME}
+USAGE = {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+
+
+def completion(content):
     message = {"role": "assistant", "content": content}
-    if tool:
-        message["tool_calls"] = [
-            {
+    return ChatCompletion(
+        **RESPONSE,
+        object="chat.completion",
+        choices=[{"index": 0, "message": message, "finish_reason": "stop"}],
+        usage=USAGE,
+    )
+
+
+def stream_completion(chunks=(), *, tool=None):
+    """模拟千问的流式响应，最后一块只报告用量。传字符串时按字符发送。"""
+    base = {**RESPONSE, "object": "chat.completion.chunk"}
+
+    def chunk(delta, finish=None):
+        choice = {"index": 0, "delta": delta, "finish_reason": finish}
+        return ChatCompletionChunk(**base, choices=[choice])
+
+    async def events():
+        for text in chunks:
+            yield chunk({"content": text})
+        if tool:
+            # 参数分两次到达，只有收齐后才能显示和执行工具。
+            first = {
+                "index": 0,
                 "id": "call_1",
                 "type": "function",
-                "function": {"name": tool, "arguments": '{"path":"sample.txt"}'},
+                "function": {"name": tool, "arguments": '{"path":'},
             }
-        ]
-    return ChatCompletion.model_validate(
-        {
-            "id": "test",
-            "object": "chat.completion",
-            "created": 1,
-            "model": config.MODEL_NAME,
-            "choices": [
-                {"index": 0, "message": message, "finish_reason": "tool_calls" if tool else "stop"}
-            ],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
-        }
-    )
+            yield chunk({"tool_calls": [first]})
+            yield chunk({"tool_calls": [{"index": 0, "function": {"arguments": '"sample.txt"}'}}]})
+        yield chunk({}, "tool_calls" if tool else "stop")
+        yield ChatCompletionChunk(**base, choices=[], usage=USAGE)
+
+    response = AsyncMock(spec=AsyncStream)
+    response.__aiter__.side_effect = events
+    return response
 
 
 class CherishCodeTests(unittest.IsolatedAsyncioTestCase):
@@ -102,17 +124,73 @@ class CherishCodeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_qwen_tool_loop(self):
         Path("sample.txt").write_text("hello", encoding="utf8")
-        self.requests.side_effect = [completion(tool="read_file"), completion("完成")]
-        result = await main.run_agent_loop("读 sample.txt", self.state)
+        self.requests.side_effect = [stream_completion(tool="read_file"), stream_completion("完成")]
+        with redirect_stdout(StringIO()) as output:
+            result = await main.run_agent_loop("读 sample.txt", self.state)
+        for label in ("tool_call", "tool_return", "● assistant", "完成"):
+            self.assertEqual(output.getvalue().count(label), 1)
         self.assertEqual(result.output, "完成")
         self.assertEqual(len(self.state.last_api_calls), 2)
         self.assertEqual(self.state.input_tokens, 20)
+        self.assertEqual(self.state.output_tokens, 4)
         first, second = self.requests.call_args_list
+        for request in (first, second):
+            self.assertIs(request.kwargs["stream"], True)
+            self.assertIs(request.kwargs["stream_options"]["include_usage"], True)
         self.assertEqual(first.kwargs["model"], config.MODEL_NAME)
         self.assertIs(first.kwargs["extra_body"]["enable_thinking"], False)
         self.assertIn("Cherish Code", str(first.kwargs["messages"]))
         self.assertIn("hello", str(second.kwargs["messages"]))
         self.assertEqual(len(session.load_history(self.state.session_id)), 4)
+
+    async def test_streamed_text_and_tool_retry(self):
+        self.requests.side_effect = [
+            stream_completion("我先读取", tool="read_file"),
+            stream_completion("请确认路径"),
+        ]
+        with redirect_stdout(StringIO()) as output:
+            await main.run_agent_loop("读不存在的文件", self.state)
+        text = output.getvalue()
+        self.assertEqual(text.count("● assistant"), 2)
+        self.assertEqual(text.count("我先读取"), 1)
+        self.assertEqual(text.count("tool_retry"), 1)
+        self.assertNotIn("tool_return", text)
+        self.assertEqual(self.state.history[2].parts[0].outcome, "retried")
+
+    async def test_first_chunk_visible_before_stream_finishes(self):
+        def chunks():
+            yield "好"
+            self.assertIn("好", output.getvalue())
+            yield "好"
+            yield "学习\n"
+            yield "  [bold]原文[/]"
+
+        self.requests.return_value = stream_completion(chunks())
+        with redirect_stdout(StringIO()) as output:
+            result = await main.run_agent_loop("测试", self.state)
+        expected = "好好学习\n  [bold]原文[/]"
+        self.assertEqual(output.getvalue().strip(), f"● assistant\n{expected}")
+        self.assertEqual(result.output, expected)
+        self.assertEqual(session.load_history(self.state.session_id)[-1].parts[0].content, expected)
+
+    async def test_broken_stream_is_not_replayed_or_saved(self):
+        def chunks():
+            yield "前半句"
+            raise ModelHTTPError(503, config.MODEL_NAME, in_stream=True)
+
+        self.requests.return_value = stream_completion(chunks())
+        with (
+            redirect_stdout(StringIO()) as output,
+            patch("agent.hooks.sleep") as wait,
+            self.assertRaises(ModelHTTPError),
+        ):
+            await main.run_agent_loop("测试断流", self.state)
+        self.assertEqual(output.getvalue().count("前半句"), 1)
+        self.assertEqual(self.requests.await_count, 1)
+        wait.assert_not_awaited()
+        self.assertIsNone(self.state.live_run)
+        self.assertEqual(self.state.history, [])
+        self.assertFalse(session.session_file(self.state.session_id).exists())
 
     async def test_qwen_review_and_recall(self):
         self.requests.side_effect = [
@@ -137,7 +215,7 @@ class CherishCodeTests(unittest.IsolatedAsyncioTestCase):
             ModelHTTPError(503, config.MODEL_NAME),
             ModelAPIError(model_name=config.MODEL_NAME, message="timeout"),
             ModelHTTPError(500, config.MODEL_NAME),
-            completion("成功"),
+            stream_completion("成功"),
         ]
         with patch("agent.hooks.sleep", new_callable=AsyncMock) as wait:
             result = await main.run_agent_loop("测试退避", self.state)
@@ -240,7 +318,7 @@ class CherishCodeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_side_question_and_fork(self):
         self.requests.side_effect = [
-            completion("主回复"),
+            stream_completion("主回复"),
             completion("临时回复"),
             completion("子任务回复"),
         ]
@@ -257,7 +335,7 @@ class CherishCodeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state.history, history)
 
     async def test_compact_and_resume(self):
-        self.requests.side_effect = [completion("原文"), completion("<summary>要点</summary>")]
+        self.requests.side_effect = [stream_completion("原文"), completion("<summary>要点</summary>")]
         await main.run_agent_loop("问题", self.state)
         await main.handle_command("/compact", self.state)
         saved = session.load_history(self.state.session_id)
@@ -303,6 +381,54 @@ class CherishCodeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("权限模式", text)
         self.assertIn("再见", text)
         self.requests.assert_not_called()
+
+    async def test_terminal_interrupt_during_stream(self):
+        visible = asyncio.Event()
+        interrupted = asyncio.Event()
+        finished = asyncio.Event()
+        scrollback = StringIO()
+
+        class Terminal(DummyOutput):
+            def write(self, data):
+                # 当前行由 prompt-toolkit 重绘。看见末字后才允许打断。
+                if "尾" in data:
+                    visible.set()
+
+            def write_raw(self, data):
+                scrollback.write(data)
+                if "已中断" in data:
+                    interrupted.set()
+                if "恢复成功" in data:
+                    finished.set()
+
+        async def stream(messages, info):
+            if not interrupted.is_set():
+                yield "第一行\n下一"
+                yield "行末尾"
+                await asyncio.Event().wait()  # 等待 Ctrl+C
+            yield "恢复"
+            yield "成功"
+
+        async def type_commands():
+            pipe.send_text("first\r")
+            await visible.wait()
+            pipe.send_text("\x03")
+            await interrupted.wait()
+            pipe.send_text("second\r")
+            await finished.wait()
+            pipe.send_text("/exit\r")
+
+        with (
+            create_pipe_input() as pipe,
+            create_app_session(input=pipe, output=Terminal()),
+            main.agent.override(model=FunctionModel(stream_function=stream)),
+            patch.object(main.background, "schedule"),
+            patch.object(session, "new_session_id", return_value="repl-test"),
+        ):
+            await asyncio.wait_for(asyncio.gather(main.main(), type_commands()), timeout=8)
+        self.assertEqual(scrollback.getvalue().count("第一行\n下一行末尾\n"), 1)
+        self.assertEqual(scrollback.getvalue().count("恢复成功\n"), 1)
+        self.assertEqual(len(session.load_history("repl-test")), 2)
 
 
 if __name__ == "__main__":

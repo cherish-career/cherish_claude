@@ -224,14 +224,15 @@ async def _inject_reminders(ctx, request_context):
 @hooks.on.model_request_error
 async def _retry_on_error(ctx, *, request_context, error):
     """主对话和子任务共享退避策略。每次重试只重新发送当前模型请求。"""
+    if not isinstance(error, ModelAPIError) or error.in_stream:
+        # 流开始之后可能已经显示了部分正文，不能从头重放。
+        raise error
     if isinstance(error, ModelHTTPError):
         if error.status_code < 500:
             raise error
         reason = f"HTTP {error.status_code}"
-    elif isinstance(error, ModelAPIError):
-        reason = "网络连接失败"
     else:
-        raise error
+        reason = "网络连接失败"
 
     # Pydantic AI 2.81 的 wrap handler 只能调用一次。attempt 从 1 开始。
     attempt = request_context.attempt

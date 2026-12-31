@@ -2,11 +2,13 @@ import asyncio
 import platform
 import re
 import time
+from contextlib import redirect_stderr, redirect_stdout
 from html import escape as html_escape
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import Completer, Completion
+from prompt_toolkit.data_structures import Point
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import HTML
 from prompt_toolkit.history import InMemoryHistory
@@ -16,15 +18,16 @@ from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.layout.layout import Layout
 from prompt_toolkit.layout.menus import CompletionsMenu
-from prompt_toolkit.patch_stdout import patch_stdout
+from prompt_toolkit.patch_stdout import StdoutProxy
 from rich.markup import escape
 
 import images
 import permissions
 from mentions import list_candidate_files
+
 from .render import console, print_system_text
 
-# 常驻输入区：输入框整个会话期间挂在屏幕底部不消失，Agent 输出通过 patch_stdout 打印在它上方，请求期间按 ESC / Ctrl+C 能立刻打断。
+# 常驻输入区：输入框始终挂在屏幕底部，Agent 输出打印在它上方，按 ESC / Ctrl+C 能立刻打断。
 
 # working 指示器的转圈动画帧
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -72,6 +75,7 @@ class Repl:
         self._task = None
         # 正在回答的 /btw，和 _task 互不影响；同一时间只答一个
         self._side_task = None
+        self._stream_line = ""
         # 是否正在请求模型，决定上方 working... 指示器的显隐
         self.working = False
         self._work_start = 0.0
@@ -123,10 +127,21 @@ class Repl:
         return Window(height=1, char="─", style="fg:ansibrightblack")
 
     def _build_app(self):
-        # 从上到下：working 指示器（请求中才显示）、task 面板（有 task 才显示）、分割线、输入行、分割线、模式行
+        # 从上到下：流式正文末行、working 指示器、task 面板、输入区
         body = HSplit(
             [
-                # working 指示器排在最上面，task 面板紧贴它下方，整组贴着输入框上方分割线
+                # 未换行的正文随输入区一起重绘。长行折叠时跟随末尾，不抢输入焦点。
+                ConditionalContainer(
+                    Window(
+                        FormattedTextControl(
+                            lambda: self._stream_line,
+                            get_cursor_position=lambda: Point(x=len(self._stream_line), y=0),
+                        ),
+                        wrap_lines=True,
+                        dont_extend_height=True,
+                    ),
+                    filter=Condition(lambda: bool(self._stream_line)),
+                ),
                 ConditionalContainer(
                     Window(FormattedTextControl(self._working_line), height=1),
                     filter=Condition(lambda: self.working),
@@ -321,6 +336,10 @@ class Repl:
                 self.state.pending_input = ""
             self.app.invalidate()
 
+    def preview_line(self, text: str) -> None:
+        self._stream_line = text.expandtabs()
+        self.app.invalidate()
+
     def start_working(self):
         # 进入请求中状态，上方显示 working...；请求结束 / 被打断后由 _process 的 finally 统一清掉
         self.working = True
@@ -349,8 +368,12 @@ class Repl:
         # 转圈动画的心跳：请求期间定时重绘
         ticker = asyncio.ensure_future(self._tick())
         try:
-            # patch_stdout 让 Agent 的 rich 输出打印在输入框上方而不是冲掉它
-            with patch_stdout(raw=True):
+            # patch_stdout 默认合并 200ms 的输出，容易让已完成的行落后于下一行的预览。
+            with (
+                StdoutProxy(raw=True, sleep_between_writes=0.02) as proxy,
+                redirect_stdout(proxy),
+                redirect_stderr(proxy),
+            ):
                 await self.app.run_async()
         finally:
             ticker.cancel()

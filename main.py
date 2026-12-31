@@ -7,6 +7,7 @@ if __name__ == "__main__":
 import asyncio
 
 from pydantic_ai import Agent
+from pydantic_ai.messages import PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta
 from pydantic_ai.usage import UsageLimits
 from pydantic_graph import End
 
@@ -18,11 +19,16 @@ import plan_mode
 import session
 import skills
 import subagents
-from agent import agent, MODEL_NAME, api_call_log
+from agent import MODEL_NAME, agent, api_call_log
 from agent.reminders import build_job_notifications
 from background_jobs import JobRegistry
 from file_history import FileHistory
 from memory import background, recall, store
+from mentions import (
+    build_mention_messages,
+    extract_at_mentions,
+    replace_image_mentions,
+)
 from tasks_store import TasksStore
 from ui.commands import (
     COMMANDS,
@@ -32,11 +38,7 @@ from ui.commands import (
     print_welcome_banner,
 )
 from ui.input_ui import Repl
-from mentions import (
-    build_mention_messages,
-    extract_at_mentions,
-    replace_image_mentions,
-)
+from ui.render import print_text_stream
 
 
 async def handle_command(user_input, state):
@@ -102,10 +104,17 @@ def inject_at_mentions(user_input, state, first_image_index):
     return user_input, attachments
 
 
-async def run_agent_loop(user_input, state, attachments=None):
-    """
-    展开 agent.run_sync()，逐节点驱动 Agent 循环，每步实时打印。
-    """
+async def text_chunks(stream):
+    """只消费一次文本事件，避免把重试钩子预读的首段再输出一遍。"""
+    async for event in stream:
+        if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
+            yield event.part.content
+        elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
+            yield event.delta.content_delta
+
+
+async def run_agent_loop(user_input, state, attachments=None, *, preview_line=None):
+    """逐节点推进 Agent，模型生成正文时就显示，工具参数收齐后再展示。"""
     api_call_log.clear()
     # 用 [Image #N] 的位置组装有序的文本和图片内容块
     if attachments:
@@ -126,10 +135,18 @@ async def run_agent_loop(user_input, state, attachments=None):
 
             # 逐个节点推进 Agent 循环，直到这一轮对话结束
             while not isinstance(node, End):
+                printed_text = False
+                if Agent.is_model_request_node(node):
+                    async with node.stream(run.ctx) as stream:
+                        printed_text = await print_text_stream(text_chunks(stream), preview_line)
+
+                # run.next 复用流结束后的完整响应，保留工具调用和会话记录。
                 node = await run.next(node)
 
                 if Agent.is_call_tools_node(node):
                     for part in node.model_response.parts:
+                        if printed_text and part.part_kind == "text":
+                            continue
                         print_part(part)
 
                 elif Agent.is_model_request_node(node):
@@ -210,7 +227,7 @@ async def main():
         repl.start_working()
         # 召回相关记忆塞进历史，模型带着过去积累的经验处理本轮输入
         await recall.inject_memories(user_input, state)
-        result = await run_agent_loop(agent_input, state, attachments)
+        result = await run_agent_loop(agent_input, state, attachments, preview_line=repl.preview_line)
         # 本轮结束后由后台提炼记忆，并顺带检查是否到了该定期合并的时候
         background.schedule(state, result.new_messages())
 
@@ -218,7 +235,7 @@ async def main():
         # 系统触发的对话轮（后台 job 完成通知）：跳过检查点、@ 解析和记忆召回，直接跑 Agent
         await compact.auto_compact_if_needed(state)
         repl.start_working()
-        result = await run_agent_loop(text, state)
+        result = await run_agent_loop(text, state, preview_line=repl.preview_line)
         background.schedule(state, result.new_messages())
 
     async def watch_jobs():
