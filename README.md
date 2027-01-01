@@ -2,6 +2,20 @@
 
 这是一个在终端里工作的 Python 编程助手。你输入问题，模型选择直接回答，也可以调用工具读写文件、执行命令、主动提问或分步跟踪任务。Pydantic AI 负责把工具结果交回模型，直到得到答复。
 
+## 首次运行
+
+在 Windows 上安装 Python 3.13，进入项目根目录，在 PowerShell 运行下列命令。
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\start.cmd
+```
+
+也可以直接双击 `start.cmd`，首次运行时缺少虚拟环境或依赖会自动安装。升级依赖时请重新执行上面的安装命令。安装需要联网。先配置当前用户的环境变量 `API_KEY`（DeepSeek）或 `DASHSCOPE_API_KEY`（千问），两者同时存在时优先使用 DeepSeek。不要将密钥放进源码。模型配置详见下方“环境和模型”。
+
+本地提交前执行 `git config --local core.hooksPath .githooks` 可启用敏感信息检查。暂存区检查仅提示命中的路径，仍应人工核对变更。离线测试命令为 `.\.venv\Scripts\python.exe -m unittest discover -s tests`。
+
 ## 先找入口
 
 从 [main.py](main.py) 底部的 `asyncio.run(main())` 开始。先读 `main()`，再跟着一次回车看 `on_submit()`。本次从 [Fork 代码带读](#fork-代码带读) 开始。前几节介绍了 [Plan 模式](#plan-模式代码带读)、[Skills](#skills-代码带读)、[图片输入](#图片输入代码带读)、[Monitor](#monitor-代码带读)、[子 Agent](#子-agent-代码带读)、[后台任务](#后台任务代码带读)、[MCP 工具调用](#mcp-工具调用代码带读)、[跨压缩回退](#跨压缩回退代码带读)、[上下文压缩](#上下文压缩代码带读)、[回退功能](#回退功能代码带读)、[长期记忆](#长期记忆代码带读)、[任务管理](#任务管理代码带读)、[主动提问](#主动提问代码带读)和[上下文注入](#上下文注入代码带读)。

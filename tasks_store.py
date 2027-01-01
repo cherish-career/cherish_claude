@@ -1,4 +1,6 @@
 """每个会话一份任务缓存，每条任务保存为独立的 UTF-8 JSON 文件。"""
+from __future__ import annotations
+
 import json
 import os
 import re
@@ -100,28 +102,104 @@ class TasksStore:
     def get(self, task_id: str) -> Task | None:
         return self._tasks.get(task_id)
 
+    def snapshot(self) -> list[dict]:
+        with _WRITE_LOCK:
+            return [asdict(task) for task in self.list()]
+
+    def restore(self, snapshot: list[dict]) -> None:
+        tasks = [Task(**row) for row in snapshot]
+        graph = {t.id: t for t in tasks}
+        if len(tasks) != len(graph):
+            raise ValueError("快照包含重复任务")
+        with _WRITE_LOCK:
+            self._commit(self._validated(graph))
+
+    @staticmethod
+    def _validated(graph: dict[str, Task]) -> dict[str, Task]:
+        # 两种依赖写法指向同一条有向边。先验证整个图，再一次性发布。
+        parents = {k: list(dict.fromkeys(v.blocked_by)) for k, v in graph.items()}
+        children = {k: list(dict.fromkeys(v.blocks)) for k, v in graph.items()}
+        for links, reverse in ((parents, children), (children, parents)):
+            for src, targets in links.items():
+                for dst in targets:
+                    if dst not in graph:
+                        raise ValueError(f"依赖任务 #{dst} 不存在")
+                    if src not in reverse[dst]:
+                        reverse[dst].append(src)
+        counts = {k: len(v) for k, v in parents.items()}
+        ready = [k for k in graph if counts[k] == 0]
+        for key in ready:
+            for other in children[key]:
+                counts[other] -= 1
+                if counts[other] == 0:
+                    ready.append(other)
+        if len(ready) != len(graph):
+            raise ValueError("任务依赖存在循环")
+        checked = {}
+        for key, task in graph.items():
+            if task.status != "pending" and any(graph[i].status != "completed" for i in parents[key]):
+                raise ValueError(f"任务 #{key} 的前置任务尚未完成")
+            checked[key] = replace(task, blocks=children[key], blocked_by=parents[key])
+        return checked
+
+    def _commit(self, graph: dict[str, Task]) -> None:
+        if self.dir.resolve() != self.dir:
+            raise ValueError("任务目录发生重定向")
+        changed = sorted(k for k in self._tasks.keys() | graph.keys() if graph.get(k) != self._tasks.get(k))
+        previous = {}
+        for key in changed:
+            path = self.dir / f"{key}.json"
+            if path.is_symlink():
+                raise ValueError("任务路径发生变化")
+            old = path.read_text(encoding="utf-8") if path.exists() else None
+            cached = self._tasks.get(key)
+            if (json.loads(old) if old else None) != (asdict(cached) if cached else None):
+                raise ValueError("任务已在其他会话中修改，请重新加载")
+            previous[path] = old
+        watermark = max(self._highwatermark, self._read_highwatermark(), max(map(int, graph), default=0))
+        if self._tasks.keys() - graph.keys():
+            _atomic_write(self.dir / ".highwatermark", str(watermark))
+        written = []
+        try:
+            for key in changed:
+                path = self.dir / f"{key}.json"
+                if key in graph:
+                    _atomic_write(path, json.dumps(asdict(graph[key]), ensure_ascii=False, indent=2))
+                else:
+                    path.unlink()
+                written.append(path)
+        except OSError:
+            for path in reversed(written):
+                if previous[path] is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    _atomic_write(path, previous[path])
+            raise
+        self._tasks = graph
+        self._highwatermark = watermark
+
     def update(self, task_id: str, **fields) -> Task:
         with _WRITE_LOCK:
             task = self._tasks[task_id]
             if fields.keys() & {"id", "blocks", "blocked_by"}:
                 raise ValueError("任务编号不可改，依赖关系只能追加")
-            # 依赖关系按传入顺序追加去重，保留已有依赖。
             for key in ("blocks", "blocked_by"):
                 added = fields.pop("add_" + key, None)
                 if added:
                     fields[key] = list(dict.fromkeys(getattr(task, key) + added))
-            updated = replace(task, **fields)
-            self._write(updated)
-            return updated
+            self._commit(self._validated(self._tasks | {task_id: replace(task, **fields)}))
+            return self._tasks[task_id]
 
     def delete(self, task_id: str) -> None:
         with _WRITE_LOCK:
-            task = self._tasks[task_id]
-            # 删除后仅靠剩余的 JSON 文件无法推算历史最大编号，先保存这个数。
-            watermark = max(self._highwatermark, self._read_highwatermark())
-            _atomic_write(self.dir / ".highwatermark", str(watermark))
-            (self.dir / f"{task.id}.json").unlink()
-            del self._tasks[task_id]
+            if task_id not in self._tasks:
+                raise KeyError(task_id)
+            graph = {
+                k: replace(t, blocks=[i for i in t.blocks if i != task_id],
+                           blocked_by=[i for i in t.blocked_by if i != task_id])
+                for k, t in self._tasks.items() if k != task_id
+            }
+            self._commit(self._validated(graph))
 
     def _read_highwatermark(self) -> int:
         path = self.dir / ".highwatermark"

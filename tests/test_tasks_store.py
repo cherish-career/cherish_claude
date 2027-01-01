@@ -23,6 +23,7 @@ class TasksStoreTests(unittest.TestCase):
         second = self.store.create("开发", "按要求开发")
         self.assertEqual((first, second), ("1", "2"))
         self.assertEqual(self.store.get(first).status, "pending")
+        self.store.create("测试", "验证")
         self.store.update(first, status="in_progress", add_blocks=[second])
         task = self.store.update(first, status="completed", add_blocks=[second, "3", second])
         self.store.update(second, add_blocked_by=[first, first])
@@ -101,3 +102,38 @@ class TasksStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.update(task_id, status="deleted")
         self.assertEqual(self.store.get(task_id).status, "pending")
+
+    def test_graph_and_snapshot(self):
+        a, b, c = [self.store.create(name, "") for name in "abc"]
+        self.store.update(b, add_blocked_by=[a], add_blocks=[c])
+        self.assertEqual(self.store.get(a).blocks, [b])
+        self.assertEqual(self.store.get(c).blocked_by, [b])
+        snap = self.store.snapshot()
+        for k, opts in ((c, {"add_blocks": [a]}), (a, {"add_blocks": [a]}),
+                        (a, {"add_blocks": ["77"]}), (b, {"status": "in_progress"}),
+                        (c, {"status": "completed"})):
+            with self.assertRaises(ValueError):
+                self.store.update(k, **opts)
+        self.assertEqual(self.store.snapshot(), snap)
+        self.store.delete(b)
+        self.assertEqual(self.store.get(a).blocks, [])
+        self.assertEqual(self.store.get(c).blocked_by, [])
+        self.store.restore(snap)
+        self.assertEqual(TasksStore("demo").snapshot(), snap)
+        self.store.update(a, status="completed")
+        self.store.update(b, status="in_progress")
+
+    def test_second_write_failure_rolls_back_graph(self):
+        import tasks_store
+        a, b = [self.store.create(name, "") for name in "ab"]
+        original = tasks_store._atomic_write
+
+        def fail_second(path, text):
+            if path.stem == b:
+                raise PermissionError
+            original(path, text)
+
+        before = self.store.snapshot()
+        with patch("tasks_store._atomic_write", side_effect=fail_second), self.assertRaises(PermissionError):
+            self.store.update(a, add_blocks=[b])
+        self.assertEqual(TasksStore("demo").snapshot(), before)

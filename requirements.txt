@@ -1,4 +1,8 @@
+-c constraints.txt
 pydantic-ai-slim[openai,mcp]==2.81.0
-prompt-toolkit
-questionary>=2,<3
-rich
+prompt-toolkit==3.0.53
+questionary==2.1.1
+rich==15.0.0
+pillow==13.0.0
+pathspec==1.1.1
+regex==2026.12.32
