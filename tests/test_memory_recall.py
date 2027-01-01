@@ -117,3 +117,21 @@ class MemoryRecallTests(unittest.IsolatedAsyncioTestCase):
         self.reply = asyncio.CancelledError()
         with self.assertRaises(asyncio.CancelledError):
             await recall.inject_memories("我喜欢什么", self.state)
+
+    async def test_exact_name_avoids_request_and_new_body_is_recalled(self):
+        path = self.save("format.md")
+        first = await recall.inject_memories("查看 format.md", self.state)
+        self.state.history.extend(first)
+        self.state.surfaced_memories.update(recall.surfaced_in(first))
+        self.assertFalse(await recall.inject_memories("查看 format.md", self.state))
+        path.write_text(path.read_text(encoding="utf-8") + "新的偏好", encoding="utf-8")
+        updated = await recall.inject_memories("查看 format.md", self.state)
+        self.assertIn("新的偏好", updated[0].parts[0].content)
+        self.assertFalse(self.requests)
+
+    async def test_expired_and_sensitive_notes(self):
+        path = self.save("format.md")
+        os.utime(path, (0, 0))
+        self.assertFalse(await recall.inject_memories("查看 format.md", self.state))
+        path.write_text("password=" + "x" * 24, encoding="utf-8")
+        self.assertFalse(await recall.inject_memories("查看 format.md", self.state))

@@ -70,7 +70,8 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
         args, kwargs = self.factory.call_args_list[0]
         self.assertEqual(args, (url,))
         self.assertEqual(kwargs["headers"], headers)
-        self.assertTrue(kwargs["include_instructions"])
+        self.assertFalse(kwargs["include_instructions"])
+        self.assertTrue(callable(kwargs["process_tool_call"]))
         self.assertEqual(len(registry.active_toolsets()), 2)
         self.clients["shared"].prefixed.assert_called_once_with("mcp__shared_")
         menu = await self.menu()
@@ -154,6 +155,7 @@ class MCPServerTests(unittest.IsolatedAsyncioTestCase):
     async def test_shutdown_even_if_background_drain_fails(self):
         self.config(registry.PROJECT_CONFIG, {"demo": {"url": "https://demo.invalid"}})
         with (
+            patch.dict(os.environ, CODING_AGENT_MCP_LAZY="0"),
             patch.object(main, "Repl", autospec=True),
             patch.object(main.store, "ensure_memory_dir"),
             patch.object(main, "SessionState") as state,

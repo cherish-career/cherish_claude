@@ -222,3 +222,21 @@ class MemoryBackgroundTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(started.wait(), timeout=2)
             await background.drain(timeout=0)
         self.assertFalse(background._background_tasks)
+
+    async def test_busy_extraction_coalesces_subsequent_turns(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        seen = []
+
+        async def handle(history, messages, sid):
+            started.set()
+            seen.append(len(messages))
+            await release.wait()
+
+        with patch.object(background, "_run_background", side_effect=handle):
+            background.schedule(self.state, self.history)
+            await started.wait()
+            background.schedule(self.state, self.history)
+            background.schedule(self.state, self.history)
+            release.set()
+            await background.drain()
+        self.assertEqual(seen, [2, 4])

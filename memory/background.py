@@ -29,7 +29,12 @@ FORK_TIMEOUT = 60
 DREAM_MIN_HOURS = 24
 DREAM_MIN_SESSIONS = 5
 
+from agent.hooks import _retry_on_error
+from privacy import redact, sanitize_messages
+from .hygiene import audit
+
 fork_hooks = Hooks()
+fork_hooks.on.model_request_error(_retry_on_error)
 
 
 @fork_hooks.on.tool_execute
@@ -80,7 +85,7 @@ def _memory_history(history: list) -> list:
                 parts.append(part)
             message = replace(message, parts=parts)
         conversation.append(message)
-    return conversation
+    return sanitize_messages(conversation)
 
 
 async def _run_fork(prompt: str, history: list):
@@ -99,7 +104,7 @@ def _manifest_section(headers: list[store.MemoryHeader]) -> str:
     index = store.index_path()
     has_index = store.is_memory_path(index) and index.is_file()
     status = "MEMORY.md 已存在，修改前先读取。" if has_index else "尚无 MEMORY.md，需要时直接创建。"
-    return f"{status}\n现有记忆文件清单：\n{store.format_manifest(headers) or '（空）'}"
+    return redact(f"{status}\n现有记忆文件清单：\n{store.format_manifest(headers) or '（空）'}")
 
 
 _EXTRACT_PROMPT = """复查刚完成的一轮对话，只提炼用户在这一轮新提供、值得跨会话保存的信息。
@@ -185,24 +190,45 @@ async def dream(history: list, *, force: bool = False, session_id: str = "") -> 
             if force:
                 print_step("[cyan]✦ memory[/]", "还没有任何记忆，无需整理")
             return
-        result = await _run_fork(_DREAM_PROMPT + "\n" + _manifest_section(headers), history)
+        report = await asyncio.to_thread(audit, headers)
+        result = await _run_fork(_DREAM_PROMPT + "\n" + report + "\n" + _manifest_section(headers), history)
         if permissions.state.mode != permissions.PLAN:
             _mark_dream_done()
-        print_step("[cyan]✦ memory[/]", escape(result.output))
+        print_step("[cyan]✦ memory[/]", escape(redact(result.output)))
 
 
 _background_tasks: set[asyncio.Task] = set()
 
 
+_pending: dict[str, tuple[list, list]] = {}
+
+
+async def _consume():
+    try:
+        while _pending:
+            sid = next(iter(_pending))
+            history, new_messages = _pending.pop(sid)
+            await _run_background(history, new_messages, sid)
+    finally:
+        _pending.clear()
+
+
 def schedule(state, new_messages) -> None:
-    """保留本轮快照。上一轮还在运行时跳过，避免堆积提炼请求。"""
-    if any(not task.done() for task in _background_tasks):
+    """按会话合并繁忙时的轮次。单个消费者串行处理，不丢下一轮。"""
+    busy = any(not task.done() for task in _background_tasks)
+    if busy and not new_messages:
         return
-    task = asyncio.create_task(
-        _run_background(list(state.history), list(new_messages), state.session_id)
-    )
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
+    sid = state.session_id
+    earlier = _pending.get(sid)
+    incoming = list(new_messages)
+    if earlier:
+        previous = earlier[1]
+        incoming = previous + incoming
+    _pending[sid] = (list(state.history), incoming)
+    if not busy:
+        task = asyncio.create_task(_consume())
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
 
 
 async def _run_background(history: list, new_messages: list, session_id: str) -> None:

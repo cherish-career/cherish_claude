@@ -115,6 +115,13 @@ def _checked_file(state: ReadFileState, path: str):
 
 def _save(deps, path, data, version, snapshot, *, complete=True, start_char=0) -> str | None:
     """写入成功后才更新读取记录。局部编辑不会扩大已读范围。"""
+    from memory import store
+    from privacy import redact
+
+    if store.is_memory_path(path):
+        body = data.decode("utf-8-sig")
+        if redact(body) != body:
+            return "错误：记忆包含疑似凭据，请移除敏感内容"
     history = getattr(deps, "file_history", None)
     try:
         # 两个写工具共用这个落盘入口，备份在校验通过后、真正修改前进行。

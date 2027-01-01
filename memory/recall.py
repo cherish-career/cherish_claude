@@ -1,6 +1,10 @@
 """从当前项目的记忆清单选出相关条目，准备本轮的上下文提醒。"""
 import asyncio
 import json
+import re
+from privacy import redact
+from settings import env_int
+from .hygiene import candidates_for
 from typing import TYPE_CHECKING
 
 from pydantic_ai.direct import model_request
@@ -25,12 +29,13 @@ SYSTEM_PROMPT = """请从记忆清单里挑选对用户最新输入明确有帮�
 async def _select(user_input: str, headers: list[store.MemoryHeader]) -> list[str]:
     """只把本次输入和文件摘要发给选择模型，不携带会话历史、正文或工具。"""
     from agent.core import model
+    from agent.resilience import retry_request
 
     try:
         prompt = f"最新输入：{user_input}\n\n记忆清单：\n{store.format_manifest(headers)}"
-        response = await model_request(
-            model,
-            [ModelRequest(parts=[UserPromptPart(prompt)], instructions=SYSTEM_PROMPT)],
+        response = await retry_request(
+            model_request, model,
+            [ModelRequest(parts=[UserPromptPart(redact(prompt))], instructions=SYSTEM_PROMPT)],
             model_settings={"temperature": 0, "max_retries": 0, "request_timeout": 15},
             model_request_parameters=ModelRequestParameters(output_mode="prompted"),
         )
@@ -55,7 +60,7 @@ async def _select(user_input: str, headers: list[store.MemoryHeader]) -> list[st
 def _build_reminder(header: store.MemoryHeader) -> str | None:
     """模型选择期间文件可能被清空、删除或替换，读取时再次检查。"""
     content = store.read_memory(header.path)
-    if not content:
+    if not content or content != redact(content):
         return None
     days = store.age_days(header.mtime)
     head = f"记忆（保存于{store.age_text(days)}）：{header.path}"
@@ -69,14 +74,26 @@ async def inject_memories(user_input: str, state: "SessionState") -> list[ModelR
     if len(user_input.strip()) < MIN_INPUT_CHARS:
         return []
     headers = await asyncio.to_thread(store.scan_memory_files)
-    candidates = {
-        h.filename: h for h in headers
-        if h.filename not in state.surfaced_memories
-    }
+    candidates = candidates_for(headers, state)
     if not candidates:
         return []
 
-    selected = await _select(user_input, list(candidates.values()))
+    # 文件名精确命中不需要一次模型选择。其他查询先按英文词和中文相邻字排序。
+    words = set(re.findall(r"(?=([\u4e00-\u9fff]{2}))", user_input.lower()))
+    words.update(re.findall(r"[a-z0-9_]{2,}", user_input.lower()))
+    words.discard("")
+
+    def score(header):
+        text = f"{header.name} {header.filename} {header.description}".lower()
+        return sum(1 for term in words if term in text)
+
+    ordered = sorted(candidates.values(), key=score, reverse=True)
+    shortlist = ordered[:env_int("MEMORY_CANDIDATES", 20)]
+    selected = [h.filename for h in ordered if h.filename.lower() in user_input.lower()][:MAX_RECALL]
+    if not selected:
+        if len(ordered) > len(shortlist) and not score(ordered[0]):
+            return []
+        selected = await _select(user_input, shortlist)
     injected = []
     for filename in selected:
         header = candidates[filename]
