@@ -44,7 +44,7 @@ async def ask_side_question(
     params = saved.request_parameters
     tools = [(tool.name, tool.description, tool.parameters_json_schema) for tool in params.function_tools]
     history = fit(
-        history, context_window(saved.model.model_name),
+        history, context_window(saved.model),
         overhead=estimate(tools) + estimate(getattr(params, "instructions", None)),
     )
     response = await retry_request(

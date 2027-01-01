@@ -19,8 +19,12 @@ def env_bool(name: str, default: bool = False) -> bool:
     return default
 
 
-def context_window(model: str = "") -> int:
+def context_window(model="") -> int:
     """模型专用值优先。不同服务商可通过同一机制显式设定实际窗口。"""
-    key = "".join(c if c.isalnum() else "_" for c in model.upper())
-    default = env_int("CONTEXT_WINDOW", 131_072, 4096)
+    name = model if isinstance(model, str) else getattr(model, "model_name", "")
+    profile = getattr(model, "profile", None) or {}
+    suggested = profile.get("context_window") if isinstance(profile, dict) else None
+    fallback = suggested if isinstance(suggested, int) and suggested >= 4096 else 131_072
+    key = "".join(c if c.isalnum() else "_" for c in name.upper())
+    default = env_int("CONTEXT_WINDOW", fallback, 4096)
     return env_int("CONTEXT_WINDOW_" + key, default, 4096) if key else default

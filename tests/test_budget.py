@@ -2,6 +2,7 @@
 import os
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded
 from pydantic_ai.messages import ModelRequest, ModelResponse, UserPromptPart, ToolCallPart, ToolReturnPart
@@ -31,6 +32,13 @@ class BudgetTests(unittest.TestCase):
         self.assertIsNone(state.get("demo"))
         self.assertEqual(msgs[2].parts[0].content, raw)
 
+    def test_summary_reserves_its_actual_output_budget(self):
+        with patch.dict(os.environ, CODING_AGENT_OUTPUT_RESERVE="10"):
+            msgs = [ModelRequest([UserPromptPart("a" * 7000)])]
+            self.assertEqual(fit(msgs, 4096), msgs)
+            with self.assertRaises(UsageLimitExceeded):
+                fit(msgs, 4096, reserve=1024)
+
     def test_excess_user_message_is_never_silently_truncated(self):
         with self.assertRaises(UsageLimitExceeded):
             fit([ModelRequest([UserPromptPart("甲" * 10000)])], 4096)
@@ -47,6 +55,12 @@ class BudgetTests(unittest.TestCase):
             with self.assertRaises(UsageLimitExceeded):
                 for name in ["A", "B"] * 3:
                     guard.entering(name, {})
+
+    def test_profile_when_no_configuration(self):
+        with patch.dict(os.environ, clear=True):
+            self.assertEqual(context_window(SimpleNamespace(
+                model_name="demo", profile={"context_window": 65536},
+            )), 65536)
 
     def test_per_model_configuration(self):
         with patch.dict(os.environ, CODING_AGENT_CONTEXT_WINDOW_DEMO_V1="8192",

@@ -26,10 +26,12 @@ def part_size(part):
     return 8 + estimate(getattr(part, "content", "")) + estimate(getattr(part, "args", ""))
 
 
-def fit(messages, window: int, *, overhead=0, reads=None):
+def fit(messages, window: int, *, overhead=0, reads=None, reserve=None):
     """按工具输出、旧回复的顺序缩减。超预算仍装不下时在发送前终止。"""
     rows = images.deduplicate(messages)
-    remaining = window - overhead - min(env_int("OUTPUT_RESERVE", 8192), window // 4)
+    if reserve is None:
+        reserve = min(env_int("OUTPUT_RESERVE", 8192), window // 4)
+    remaining = window - overhead - reserve
     seen = set()
     paths = {}
     replaceable = []
@@ -89,7 +91,7 @@ async def bound_request(ctx, request_context):
     ]
     overhead = estimate(tools) + estimate(instructions)
     request_context.messages = fit(
-        request_context.messages, context_window(request_context.model.model_name),
+        request_context.messages, context_window(request_context.model),
         overhead=overhead, reads=ctx.deps.read_file_state,
     )
     return request_context

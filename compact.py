@@ -14,7 +14,7 @@ import mentions
 import session
 from settings import context_window
 from privacy import redact
-from agent.context_budget import fit
+from agent.context_budget import estimate, fit
 from plan_state import Review
 from agent.core import model
 from agent.file_state import ReadFileState
@@ -23,8 +23,7 @@ from ui.render import console
 if TYPE_CHECKING:
     from ui.commands import SessionState
 
-# 沿用示例项目的预算。它是本程序的触发策略，实际模型的窗口可能不同。
-CONTEXT_WINDOW = 131_072
+# 摘要输出和下一轮新问题各预留一部分窗口，实际窗口跟随模型。
 COMPACT_OUTPUT_RESERVE = 20_000
 AUTO_COMPACT_BUFFER = 10_000
 MAX_COMPACT_FAILURES = 3
@@ -51,7 +50,7 @@ summarizer = Agent(
 
 
 def compact_threshold() -> int:
-    window = context_window(getattr(summarizer.model, "model_name", ""))
+    window = context_window(summarizer.model)
     return window - min(window // 3, COMPACT_OUTPUT_RESERVE + AUTO_COMPACT_BUFFER)
 
 
@@ -80,10 +79,12 @@ def total_tokens(history) -> tuple[int, int]:
 def extract_summary(text: str) -> str:
     """只保留正式摘要。兼容直接返回纯正文的模型，拒绝空白和未闭合的摘要。"""
     text = re.sub(r"<(analysis|think)>.*?(?:</\1>|$)", "", text, flags=re.S | re.I)
-    match = re.search(r"<summary>(.*?)</summary>", text, flags=re.S | re.I)
-    if match:
-        return match.group(1).strip()
-    return "" if re.search(r"</?summary>", text, re.I) else text.strip()
+    if not re.search(r"</?summary\b", text, re.I):
+        return text.strip()
+    match = re.fullmatch(r"<summary>(.*?)</summary>", text.strip(), flags=re.S | re.I)
+    if not match or re.search(r"</?summary\b", match.group(1), re.I):
+        return ""
+    return match.group(1).strip()
 
 
 def restore_file_messages(old_state: ReadFileState, new_state: ReadFileState) -> list:
@@ -156,11 +157,12 @@ async def run_compact(state: "SessionState", custom_instructions: str = "") -> N
         prompt += f"\n\n用户希望摘要重点保留的内容：\n{extra}"
     console.print("正在压缩上下文…")
     # 摘要使用独立副本，保留磁盘中未裁剪的原始记录。
-    window = context_window(getattr(summarizer.model, "model_name", ""))
-    history = fit(state.history, window, overhead=len(prompt) + 512)
+    window = context_window(summarizer.model)
+    reserve = min(COMPACT_OUTPUT_RESERVE, window // 4)
+    history = fit(state.history, window, overhead=estimate(prompt) + 512, reserve=reserve)
     result = await summarizer.run(
         prompt, message_history=history, usage_limits=UsageLimits(request_limit=1),
-        model_settings={"max_tokens": min(COMPACT_OUTPUT_RESERVE, window // 4)},
+        model_settings={"max_tokens": reserve},
     )
     summary = redact(extract_summary(result.output))
     if not summary or result.response.finish_reason in ("length", "content_filter", "error"):

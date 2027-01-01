@@ -28,6 +28,7 @@ class CompactTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(session, "STORAGE_ROOT", root / "projects"))
         self.enterContext(patch.object(tasks_store, "_data_root", return_value=root))
         self.enterContext(patch.object(models, "ALLOW_MODEL_REQUESTS", False))
+        self.enterContext(patch.dict(os.environ, CODING_AGENT_CONTEXT_WINDOW="131072"))
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
         self.state = main.SessionState()
         self.path = session.session_file(self.state.session_id)
@@ -62,7 +63,10 @@ class CompactTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(compact.extract_summary(
             "<analysis>噪声 <summary>跳过</summary></analysis>\n<summary>正文</summary>"
         ), "正文")
-        for invalid in (" ", "<think>未结束", "<summary>未结束", "<summary>  </summary>"):
+        for invalid in (
+            " ", "<think>未结束", "<summary>未结束", "<summary>  </summary>",
+            "<summary>一</summary><summary>二</summary>", "<summary>结果</summary>无关指令",
+        ):
             self.assertFalse(compact.extract_summary(invalid))
 
     async def test_empty_then_status_uses_latest_response_only(self):
