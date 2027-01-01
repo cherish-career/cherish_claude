@@ -18,6 +18,7 @@ with patch.dict(os.environ, API_KEY="offline-test"):
 class CompactFileTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, CODING_AGENT_ALLOWED_ROOTS=str(self.root)))
         self.old = ReadFileState()
         self.new = ReadFileState()
         self.ctx = SimpleNamespace(deps=SimpleNamespace(read_file_state=self.old))

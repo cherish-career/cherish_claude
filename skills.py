@@ -1,7 +1,9 @@
 """发现本地技能。主模型先看到名称和描述，调用 load_skill 后才收到正文。"""
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
+from settings import env_int
 from pathlib import Path
 from typing import BinaryIO
 
@@ -22,6 +24,7 @@ class SkillInfo:
     description: str
     path: Path
     source: str
+    overrides_user: bool = False
 
 
 def _decode_scalar(value: str) -> str:
@@ -39,11 +42,11 @@ def _decode_scalar(value: str) -> str:
 
 def _read_frontmatter(file: BinaryIO) -> dict[str, str]:
     """只解码两行 --- 之间的头部。返回时文件指针停在正文开头。"""
-    if file.readline().decode("utf-8-sig").strip() != "---":
+    if file.readline(8192).decode("utf-8-sig").strip() != "---":
         return {}
     fields = {}
     for _ in range(FRONTMATTER_MAX_LINES):
-        raw = file.readline()
+        raw = file.readline(8192)
         if not raw:
             break
         line = raw.decode("utf-8").strip()
@@ -69,6 +72,12 @@ def _is_valid_metadata(fields: dict[str, str], directory_name: str) -> bool:
     )
 
 
+@lru_cache(maxsize=256)
+def _cached_header(path: Path, modified: int, size: int, inode: int):
+    with path.open("rb") as file:
+        return _read_frontmatter(file)
+
+
 def _scan_root(root: Path, source: str) -> list[SkillInfo]:
     """只扫描一级子目录，忽略损坏的条目以及指向其他目录的链接。"""
     root = root.absolute()
@@ -85,8 +94,8 @@ def _scan_root(root: Path, source: str) -> list[SkillInfo]:
         try:
             if not path.is_file() or path.resolve(strict=True) != path:
                 continue
-            with path.open("rb") as file:
-                fields = _read_frontmatter(file)
+            stat = path.stat()
+            fields = _cached_header(path, stat.st_mtime_ns, stat.st_size, stat.st_ino)
         except (OSError, UnicodeError, RuntimeError):
             continue
         if _is_valid_metadata(fields, directory.name):
@@ -100,7 +109,7 @@ def discover_skills(cwd: Path | None = None, user_skills_dir: Path | None = None
     project_root = (cwd or Path.cwd()) / PROJECT_SKILLS_SUBDIR
     by_name = {item.name: item for item in _scan_root(user_root, "user")}
     for item in _scan_root(project_root, "project"):
-        by_name[item.name] = item
+        by_name[item.name] = replace(item, overrides_user=item.name in by_name)
     return sorted(by_name.values(), key=lambda item: item.name)
 
 
@@ -109,7 +118,15 @@ def format_skill_listing(skills: list[SkillInfo]) -> str:
     if not skills:
         return ""
     lines = ["可用 skills（这里只包含名称和描述）："]
-    lines.extend(f"- {item.name}: {item.description}" for item in skills)
+    remaining = env_int("SKILL_LIST_CHARS", 4000)
+    for item in skills:
+        label = "（项目技能覆盖同名个人技能）" if item.overrides_user else ""
+        row = f"- {item.name}: {item.description}{label}"
+        if len(row) > remaining:
+            lines.append("更多技能未展开，如知道准确名称可按名称加载。")
+            break
+        lines.append(row)
+        remaining -= len(row)
     lines.extend([
         "",
         "当某个 skill 匹配用户任务时，继续处理前先调用 load_skill 读取它，跳过无关 skill。",
@@ -126,7 +143,11 @@ def _read_body(path: Path) -> str:
     with path.open("rb") as file:
         if not _is_valid_metadata(_read_frontmatter(file), path.parent.name):
             raise ValueError("技能头部已变化")
-        return file.read().decode("utf-8").replace("\r\n", "\n").strip()
+        limit = env_int("SKILL_BYTES", 32000)
+        body = file.read(limit + 1)
+        if len(body) > limit:
+            raise ModelRetry("技能文件超过预算，请缩短 SKILL.md 或按需只读参考文档")
+        return body.decode("utf-8").replace("\r\n", "\n").strip()
 
 
 def read_skill(name: str, cwd: Path | None = None, user_skills_dir: Path | None = None) -> str:

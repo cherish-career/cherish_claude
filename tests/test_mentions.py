@@ -36,7 +36,7 @@ class MentionTests(unittest.TestCase):
             run.return_value.returncode = 0
             run.return_value.stdout = "目录/有 空格.py\0.env\0local/test.KEY\0test.py\0"
             self.assertEqual(list_candidate_files(), ["目录/有 空格.py", "test.py"])
-            self.assertEqual(run.call_args.args[0], ["git", "ls-files", "-z"])
+            self.assertEqual(run.call_args.args[0], ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"])
 
     def test_fallback_candidates_skip_caches(self):
         for name in ("main.py", "src/中文 文档.md", ".venv/lib.py", "build/a", "__pycache__/b", ".env.local"):

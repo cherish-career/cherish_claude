@@ -6,8 +6,13 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import RLock
 
 from pydantic_ai.exceptions import ModelRetry
+
+# 一把可重入锁串行化主 Agent、子 Agent 和记忆工具的版本复核与提交。
+# 会话自身的 FileHistory 锁只能保护单个会话。
+FILE_WRITES = RLock()
 
 
 def read_versioned(path: str) -> tuple[bytes, tuple[int, bytes]]:
@@ -21,10 +26,24 @@ def read_versioned(path: str) -> tuple[bytes, tuple[int, bytes]]:
 
 def save_versioned(path: str, data: bytes, expected: tuple[int, bytes] | None) -> tuple[int, bytes]:
     """新建时禁止覆盖。更新时先写同目录临时文件，提交前再次核对原文件。"""
+    with FILE_WRITES:
+        return _save_versioned(path, data, expected)
+
+
+def _save_versioned(path: str, data: bytes, expected: tuple[int, bytes] | None) -> tuple[int, bytes]:
     target = Path(path).resolve()
     if expected is None:
-        with target.open("xb") as f:
-            f.write(data)
+        f = target.open("xb")
+        with f:
+            opened = os.fstat(f.fileno())
+            try:
+                f.write(data)
+                f.flush()
+            except OSError:
+                f.close()
+                if target.exists() and os.path.samestat(opened, target.stat()):
+                    target.unlink()
+                raise
     else:
         if not os.access(target, os.W_OK):
             raise PermissionError(path)
@@ -91,12 +110,12 @@ class ReadFileState:
     def stale_paths(self) -> list[str]:
         """只对新发现的改动提醒一次。这里仅查时间，实际编辑前仍会校验内容摘要。"""
         stale = []
-        for record in self._state.values():
+        for record in list(self._state.values()):
             path = record["path"]
             try:
                 mtime = os.stat(path).st_mtime_ns
             except OSError:
-                # 文件被删除或暂时无法访问，交给文件工具处理。
+                # 删除或移动使用单独提醒，暂时无法访问仍交给文件工具处理。
                 continue
             if mtime == record["timestamp"]:
                 record.pop("reminded_mtime", None)
@@ -105,6 +124,22 @@ class ReadFileState:
                 record["reminded_mtime"] = mtime
                 stale.append(path)
         return stale
+
+    def missing_paths(self) -> list[str]:
+        """已读文件消失只提醒一次，重新出现后恢复观察。"""
+        missing = []
+        for record in list(self._state.values()):
+            try:
+                os.stat(record["path"])
+            except FileNotFoundError:
+                if not record.get("missing"):
+                    record["missing"] = True
+                    missing.append(record["path"])
+            except OSError:
+                continue
+            else:
+                record.pop("missing", None)
+        return missing
 
     @staticmethod
     def matches(record: dict, version: tuple[int, bytes]) -> bool:

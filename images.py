@@ -1,5 +1,9 @@
 """读入本地图片与粘贴的截图，按它们在问题中的位置构造多模态输入。"""
 import os
+from io import BytesIO
+from hashlib import sha256
+from PIL import Image
+from settings import env_int
 import platform
 import re
 import subprocess
@@ -32,7 +36,11 @@ def load_image(path: str | Path) -> BinaryImage:
     media_type = IMAGE_EXTENSIONS.get(source.suffix.lower())
     if media_type is None:
         raise ValueError("不支持的图片格式")
-    data = source.read_bytes()
+    maximum = env_int("IMAGE_BYTES", 8 * 1024 * 1024)
+    with source.open("rb") as fp:
+        data = fp.read(maximum + 1)
+    if len(data) > maximum:
+        raise ValueError("图片超出大小限制")
     signatures = {
         "image/png": data.startswith(b"\x89PNG\r\n\x1a\n"),
         "image/jpeg": data.startswith(b"\xff\xd8\xff"),
@@ -41,7 +49,52 @@ def load_image(path: str | Path) -> BinaryImage:
     }
     if not signatures[media_type]:
         raise ValueError("图片为空或文件头与扩展名不符")
+    try:
+        with Image.open(BytesIO(data)) as opened:
+            if opened.width * opened.height > env_int("IMAGE_PIXELS", 24_000_000):
+                raise ValueError("图片分辨率过大")
+            if max(opened.size) > env_int("IMAGE_EDGE", 2048) and not getattr(opened, "is_animated", False):
+                edge = env_int("IMAGE_EDGE", 2048)
+                opened.thumbnail((edge, edge))
+                buffer = BytesIO()
+                opened.save(buffer, format=opened.format or "PNG")
+                data = buffer.getvalue()
+                if len(data) > maximum:
+                    raise ValueError("缩放后的图片超出大小限制")
+    except (Image.DecompressionBombError, OSError, SyntaxError) as exc:
+        raise ValueError("图片格式损坏或分辨率超限") from exc
     return BinaryImage(data=data, media_type=media_type)
+
+
+def deduplicate(history):
+    """仅在发给模型的副本中保留最近一次图片，原始记录和回退索引不变。"""
+    from dataclasses import replace
+    seen = set()
+
+    def unique(value):
+        if isinstance(value, BinaryContent) and value.is_image:
+            key = sha256(value.data).digest()
+            if key in seen:
+                return "[重复图片，见后续同一张图片]"
+            seen.add(key)
+        if isinstance(value, (list, tuple)):
+            return list(reversed([unique(item) for item in reversed(value)]))
+        return value
+
+    result = []
+    for msg in reversed(history):
+        if msg.kind != "request":
+            result.append(msg)
+            continue
+        parts = []
+        for part in reversed(msg.parts):
+            if part.part_kind in ("user-prompt", "tool-return"):
+                content = unique(part.content)
+                if content is not part.content:
+                    part = replace(part, content=content)
+            parts.append(part)
+        result.append(replace(msg, parts=parts[::-1]))
+    return result[::-1]
 
 
 def build_user_content(
@@ -82,6 +135,11 @@ def build_user_content(
             content.append(image)
         if pasted_indices is not None:
             pasted_indices.append(positions[index])
+    pictures = [p for p in content if isinstance(p, BinaryContent)]
+    if len(pictures) > env_int("MAX_IMAGES", 6):
+        raise ValueError("本轮图片数量超出限制，请分批发送")
+    if sum(len(p.data) for p in pictures) > env_int("TOTAL_IMAGE_BYTES", 24 * 1024 * 1024):
+        raise ValueError("本轮图片总大小超出限制，请分批发送")
     return content
 
 

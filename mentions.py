@@ -12,6 +12,10 @@ from pydantic_ai.messages import (
 )
 
 import images
+from pathspec import GitIgnoreSpec
+from settings import env_int
+from workspace_access import path_allowed
+from privacy import is_sensitive
 
 if TYPE_CHECKING:
     from agent.file_state import ReadFileState
@@ -67,25 +71,39 @@ def build_mention_messages(
     # 补全只用文件名，打开输入框时不必初始化 Agent。
     from agent.tools import read_and_register
 
+    from agent.file_state import ReadFileState
+
     messages = []
+    remaining = env_int("MENTION_CHARS", 48000)
     seen = set()
     loaded_images = {}
     for path in paths:
         try:
             absolute = os.path.abspath(os.path.expanduser(path))
+            if not path_allowed(absolute):
+                raise ValueError("受保护的路径")
             key = os.path.normcase(os.path.realpath(absolute))
             if not os.path.isfile(absolute):
                 raise FileNotFoundError(path)
             if images.is_image(absolute):
                 if image_files is not None:
                     if key not in loaded_images:
+                        if len(loaded_images) >= env_int("MAX_IMAGES", 6):
+                            raise ValueError("图片过多")
                         loaded_images[key] = images.load_image(absolute)
                     image_files[path] = loaded_images[key]
                 continue
             if key in seen:
                 continue
             seen.add(key)
-            numbered = read_and_register(state, absolute)
+            if remaining < 16:
+                raise ValueError("已达到本轮引用上限")
+            staged = ReadFileState()
+            numbered = read_and_register(staged, absolute, budget=remaining)
+            if len(numbered) > remaining:
+                raise ValueError("引用超出预算")
+            remaining -= len(numbered)
+            state.include(staged)
         except (OSError, ValueError):
             if skipped is not None:
                 skipped.append(path)
@@ -98,7 +116,7 @@ def build_mention_messages(
 def _suggest_file(path: str | Path) -> bool:
     """在补全菜单里隐藏常见密钥文件和字节码，手动输入的路径仍按原样解析。"""
     name = Path(path).name.casefold()
-    return name != ".env" and not name.startswith(".env.") and not name.endswith((".key", ".pyc"))
+    return not is_sensitive(path) and not name.endswith(".pyc")
 
 
 def _can_restore(path: Path) -> bool:
@@ -126,10 +144,10 @@ def restore_file_messages(
         if len(picked) >= max_files or max_chars <= 0:
             break
         try:
-            if not _can_restore(Path(path)):
+            if not path_allowed(path) or not _can_restore(Path(path)):
                 continue
             old = old_state.get(path, touch=False)
-            if not old:
+            if not old or old.get("char_offset"):
                 continue
             offset, limit = old["offset"], old["limit"]
             if not old["complete"]:
@@ -156,7 +174,7 @@ def list_candidate_files() -> list[str]:
     """优先列出 Git 跟踪的文件，使用 NUL 分隔保留中文和空格。无结果时遍历工作目录。"""
     try:
         result = subprocess.run(
-            ["git", "ls-files", "-z"], capture_output=True, text=True,
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=2,
         )
         if result.returncode == 0 and result.stdout:
@@ -165,9 +183,27 @@ def list_candidate_files() -> list[str]:
         pass
 
     files = []
+    rules = {}
     for root, dirs, names in os.walk("."):
+        base = Path(root)
+        try:
+            ignore = base / ".gitignore"
+            if ".gitignore" in names and path_allowed(ignore):
+                rules[base] = GitIgnoreSpec.from_lines(ignore.read_text(encoding="utf-8-sig").splitlines())
+        except (OSError, ValueError):
+            pass
+
+        def ignored(path):
+            decision = None
+            for parent in reversed(path.parents):
+                if parent in rules:
+                    match = rules[parent].check_file(path.relative_to(parent).as_posix())
+                    if match.include is not None:
+                        decision = match.include
+            return bool(decision)
+
         dirs[:] = [d for d in dirs if not d.startswith(".") and d not in IGNORED_DIRS]
         for name in names:
-            if _suggest_file(name):
+            if _suggest_file(name) and not ignored(base / name):
                 files.append((Path(root) / name).as_posix())
     return sorted(files, key=str.casefold)

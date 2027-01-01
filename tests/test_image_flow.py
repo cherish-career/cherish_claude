@@ -204,11 +204,13 @@ class ImageInputTests(unittest.TestCase):
 
     def test_all_supported_formats_and_plain_text(self):
         self.folder.mkdir(parents=True)
-        for ext, mime, data in (
-            (".png", "image/png", PNG), (".GIF", "image/gif", GIF),
-            (".jpeg", "image/jpeg", b"\xff\xd8\xff"), (".JpG", "image/jpeg", b"\xff\xd8\xff"),
-            (".webp", "image/webp", b"RIFF\x00\x00\x00\x00WEBP"),
-        ):
+        from PIL import Image
+        from io import BytesIO
+        for ext, mime in ((".png", "image/png"), (".GIF", "image/gif"),
+                          (".jpeg", "image/jpeg"), (".JpG", "image/jpeg"), (".webp", "image/webp")):
+            sample = BytesIO()
+            Image.new("RGB", (1, 1)).save(sample, format=mime.split("/")[1])
+            data = sample.getvalue()
             path = self.folder / ("picture" + ext)
             path.write_bytes(data)
             self.assertTrue(images.is_image(path))

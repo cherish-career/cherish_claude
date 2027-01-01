@@ -4,7 +4,7 @@ import io
 import json
 import os
 import unittest
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import call, patch
@@ -21,6 +21,7 @@ with patch.dict(os.environ, API_KEY="offline-test"):
 class AgentTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(chdir(root))
         self.enterContext(patch("session.STORAGE_ROOT", root))
         self.enterContext(patch.object(permissions, "state", permissions.PermissionState()))
         self.config = root / "config.py"
@@ -183,7 +184,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unexpected_tool_error_reaches_model(self):
         tool = DeltaToolCall("read_file", '{"path":"test.txt"}', tool_call_id="read-1")
-        with patch("agent.tools.file.read_versioned", side_effect=ValueError("模拟异常")):
+        with patch("agent.tools.file.read_page", side_effect=ValueError("模拟异常")):
             await self.ask(({0: tool},), ("文件读取失败",))
         self.assertIn("ValueError", self.requests[1][0].content)
         self.assertIn("模拟异常", self.requests[1][0].content)

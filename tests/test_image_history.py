@@ -118,6 +118,8 @@ class ImageHistoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_rewind_after_compact_restores_only_pasted_images_in_number_order(self):
         state = self.state
         prompt = "比较 [Image #2] 和 @demo.gif 以及 [Image #1]"
+        import base64
+        self.gif = BinaryImage(base64.b64decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="), media_type="image/gif")
         Path("demo.gif").write_bytes(self.gif.data)
         another = BinaryImage(b"\xff\xd8\xffJPEG", media_type="image/jpeg")
         content = ["比较 ", another, " 和 ", self.gif, " 以及 ", self.png]
@@ -133,7 +135,7 @@ class ImageHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.history[len(self.turn)].metadata["pasted_image_indices"], [5, 1])
 
         async def summarize(messages, info):
-            self.assertEqual(messages[2].parts[0].content.data, self.gif.data)
+            self.assertEqual(messages[2].parts[0].content.data, self.tool.content.data)
             return ModelResponse([TextPart("<summary>看过布局</summary>")])
 
         with compact.summarizer.override(model=FunctionModel(summarize)):

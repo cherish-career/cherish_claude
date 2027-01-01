@@ -8,9 +8,11 @@ from pydantic_ai import BinaryContent, RunContext
 from pydantic_ai.exceptions import ModelRetry
 
 import images
-from background_jobs import JobRegistry, decode_log
+from settings import env_int
+from ..pages import PageError, read_page
+from background_jobs import JobRegistry
 from ..deps import AgentDeps
-from ..file_state import ReadFileState, read_versioned, save_versioned
+from ..file_state import FILE_WRITES, ReadFileState, read_versioned, save_versioned
 
 
 DEFAULT_MAX_LINES = 2000
@@ -27,6 +29,7 @@ def _with_line_numbers(content: str, start_line: int = 1) -> str:
 
 def read_file(
     ctx: RunContext[AgentDeps], path: str, offset: int = 1, limit: int | None = None,
+    char_offset: int = 0,
 ) -> str | BinaryContent:
     """读取 UTF-8 文本或 PNG、JPEG、GIF、WebP 图片。
 
@@ -36,6 +39,7 @@ def read_file(
     Args:
         path: 文件路径。
         offset: 起始行号，从 1 开始。
+        char_offset: 超长行内从 0 开始的字符位置，根据续读提示传入。
         limit: 本次最多读取的行数，省略时最多 2000 行。
     """
     if images.is_image(path):
@@ -46,12 +50,12 @@ def read_file(
         except (OSError, ValueError) as exc:
             return f"错误：无法读取图片 {path} ({exc})"
 
-    if offset < 1 or (limit is not None and limit < 1):
+    if char_offset < 0 or offset < 1 or (limit is not None and limit < 1):
         raise ModelRetry("offset 和 limit 必须为正整数，第一行的 offset 为 1")
     try:
         return read_and_register(
             ctx.deps.read_file_state, path, offset, limit, skip_unchanged=True,
-            job_registry=getattr(ctx.deps, "job_registry", None),
+            job_registry=getattr(ctx.deps, "job_registry", None), char_offset=char_offset,
         )
     except FileNotFoundError:
         raise ModelRetry(f"文件 {path} 不存在，请确认路径或换一个文件")
@@ -61,38 +65,35 @@ def read_file(
         raise ModelRetry(f"没有权限读取 {path}，请换一个可读的文件")
     except UnicodeDecodeError:
         return f"错误：无法按 UTF-8 文本读取 {path}"
+    except PageError as exc:
+        raise ModelRetry(str(exc)) from exc
 
 
 def read_and_register(
     state: ReadFileState, path: str, offset: int = 1, limit: int | None = None,
     *, skip_unchanged: bool = False, job_registry: JobRegistry | None = None,
+    char_offset: int = 0, budget: int | None = None,
 ) -> str:
     """工具读取和 @ 引用共用版本校验、分段与登记。显式 @ 每次都附上本轮的正文。"""
-    raw, version = read_versioned(path)
+    is_log = job_registry is not None and job_registry.owns_log(path)
+    page = read_page(path, offset, limit or DEFAULT_MAX_LINES, char_offset,
+                     budget if budget is not None else env_int("READ_CHARS", 32000), log=is_log)
     record = state.get(path)
-    if skip_unchanged and record and record["offset"] == offset and record["limit"] == limit:
-        if state.matches(record, version):
-            return "文件内容没有变化，请参考上次 read_file 的结果，不必重复读取"
-
-    # 命令日志可能使用系统编码，读取时不把它登记成可编辑的 UTF-8 项目文件。
-    is_job_log = job_registry is not None and job_registry.owns_log(path)
-    text = decode_log(raw) if is_job_log else raw.decode("utf-8-sig")
-    lines = text.splitlines(keepends=True)
-    total = len(lines)
-    start = offset - 1
-    if start >= total and (total or start):
-        return f"警告：文件只有 {total} 行，但 offset 是 {offset}，没有内容可读"
-    end = start + (limit if limit is not None else DEFAULT_MAX_LINES)
-    selected = "".join(lines[start:end])
-    if not is_job_log:
-        state.record(
-            path, selected, offset, limit, version=version,
-            complete=start == 0 and end >= total, start_char=sum(map(len, lines[:start])),
-        )
-
-    result = _with_line_numbers(selected, offset)
-    if limit is None and end < total:
-        result += f"\n\n（文件共 {total} 行，还有 {total - end} 行未显示。用 offset={end + 1} 继续读取）"
+    if (not is_log and skip_unchanged and record and record["offset"] == offset
+            and record["limit"] == limit and record["start_char"] == page.start
+            and record["content"] == page.text and state.matches(record, page.version)):
+        return "文件内容没有变化，请参考上次 read_file 的结果，不必重复读取"
+    if offset > page.total and (page.total or offset > 1):
+        return f"警告：文件只有 {page.total} 行，但 offset 是 {offset}，没有内容可读"
+    if not page.text and page.truncated:
+        raise ValueError("本次读取预算不足，请缩小引用范围")
+    if not is_log:
+        state.record(path, page.text, offset, limit, version=page.version,
+                     complete=page.start == 0 and not page.truncated, start_char=page.start)
+        state.get(path)["char_offset"] = char_offset
+    result = _with_line_numbers(page.text, offset)
+    if page.truncated and (limit is None or page.next_line < offset + limit):
+        result += f"\n\n（文件共 {page.total} 行，用 offset={page.next_line}, char_offset={page.column} 继续读取）"
     return result
 
 
@@ -117,7 +118,7 @@ def _save(deps, path, data, version, snapshot, *, complete=True, start_char=0) -
     history = getattr(deps, "file_history", None)
     try:
         # 两个写工具共用这个落盘入口，备份在校验通过后、真正修改前进行。
-        with history.track_edit(path, data) if history is not None else nullcontext():
+        with FILE_WRITES, (history.track_edit(path, data) if history is not None else nullcontext()):
             new_version = save_versioned(path, data, version)
     except FileExistsError:
         raise ModelRetry(f"{path} 已被创建，请先用 read_file 读取它")
