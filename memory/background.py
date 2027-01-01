@@ -30,11 +30,13 @@ DREAM_MIN_HOURS = 24
 DREAM_MIN_SESSIONS = 5
 
 from agent.hooks import _retry_on_error
+from agent.context_budget import bound_request
 from privacy import redact, sanitize_messages
 from .hygiene import audit
 
 fork_hooks = Hooks()
 fork_hooks.on.model_request_error(_retry_on_error)
+fork_hooks.on.before_model_request(bound_request)
 
 
 @fork_hooks.on.tool_execute

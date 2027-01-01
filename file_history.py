@@ -27,6 +27,8 @@ class Checkpoint:
     backups: dict[str, int] = field(default_factory=dict)
     archive_name: str | None = None
     archive_digest: str | None = None
+    tasks: list[dict] | None = None
+    review: dict | None = None
 
 
 @dataclass
@@ -74,6 +76,7 @@ class FileHistory:
         self.expected: dict[str, str | None] = {}
         # 重读并编辑过用户手改的文件后，可以回到这次手改，但不能跨过它。
         self.external_versions: dict[str, int] = {}
+        self._saved_digest: str | None = None
         self._load()
 
     def __deepcopy__(self, memo):
@@ -157,7 +160,9 @@ class FileHistory:
             raise
 
     @_locked
-    def make_checkpoint(self, history_index: int, prompt: str) -> None:
+    def make_checkpoint(
+        self, history_index: int, prompt: str, *, tasks: list[dict] | None = None, review: dict | None = None,
+    ) -> None:
         """每条普通输入建一个检查点，内容变化时才增加版本。"""
         backups = {}
         for path, versions in self.versions.items():
@@ -170,7 +175,9 @@ class FileHistory:
             if _digest(data) != versions[-1]:
                 versions.append(self._backup(data))
             backups[path] = len(versions)
-        self.checkpoints.append(Checkpoint(history_index, prompt, time.time(), backups))
+        self.checkpoints.append(Checkpoint(
+            history_index, prompt, time.time(), backups, tasks=tasks, review=review,
+        ))
         try:
             self._save()
         except (OSError, ValueError):
@@ -307,14 +314,24 @@ class FileHistory:
             "external_versions": self.external_versions,
         }
         raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-        session.atomic_write(self.dir / "checkpoints.json", raw)
+        path = self.dir / "checkpoints.json"
+        with session.session_lock(self.session_id, "checkpoints"):
+            session._check_regular(path)
+            previous = path.read_bytes() if path.exists() else None
+            if _digest(previous) != self._saved_digest:
+                raise ValueError("检查点已被其他进程更改，请重新恢复会话")
+            session.atomic_write(path, raw)
+            self._saved_digest = _digest(raw)
 
     def _load(self) -> None:
         path = self.dir / "checkpoints.json"
         if not path.exists():
             return
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            session._check_regular(path)
+            raw = path.read_bytes()
+            self._saved_digest = _digest(raw)
+            data = json.loads(raw)
             self.checkpoints = [Checkpoint(**cp) for cp in data["checkpoints"]]
             self.versions = data["versions"]
             self.expected = data["expected"]
@@ -352,6 +369,10 @@ class FileHistory:
                     cp.archive_digest != digest or not isinstance(cp.prompt, str)
                     or type(cp.history_index) is not int or cp.history_index < previous
                     or not math.isfinite(cp.timestamp)
+                    or cp.tasks is not None and (
+                        not isinstance(cp.tasks, list) or not all(isinstance(task, dict) for task in cp.tasks)
+                    )
+                    or cp.review is not None and not isinstance(cp.review, dict)
                 ):
                     raise ValueError("无效的对话检查点")
                 previous = cp.history_index

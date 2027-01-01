@@ -99,6 +99,10 @@ class ReadFileState:
             self._state.move_to_end(key)
         return record
 
+    def forget(self, path: str):
+        """对应工具正文被移出请求后，必须重新读取才能编辑。"""
+        self._state.pop(_key(path), None)
+
     def paths(self) -> list[str]:
         """按上次使用时间从旧到新返回绝对路径。"""
         return [record["path"] for record in self._state.values()]

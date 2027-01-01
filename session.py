@@ -5,6 +5,7 @@ import re
 import shutil
 import stat
 from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -44,7 +45,64 @@ def is_synthetic_response(message: ModelResponse) -> bool:
 
 
 def session_file(session_id: str) -> Path:
+    if not re.fullmatch(r"[\w-]+", session_id) or (
+        hasattr(os.path, "isreserved") and os.path.isreserved(session_id)
+    ):
+        raise ValueError("会话编号无效")
     return project_dir() / f"{session_id}.jsonl"
+
+
+def auxiliary_path(session_id: str, kind: str) -> Path:
+    """附加状态与对话按项目隔离。拒绝跟随重定向目录或非普通文件。"""
+    project = session_file(session_id).parent
+    if not re.fullmatch(r"[\w-]+", kind):
+        raise ValueError("存储类别无效")
+    folder = project / kind
+    if folder.resolve() != project.parent.resolve() / project.name / kind:
+        raise OSError("会话状态目录已重定向")
+    target = folder / f"{session_id}.json"
+    _check_regular(target)
+    return target
+
+
+def _check_regular(path: Path) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError("记录必须是无链接的普通文件")
+
+
+class SessionBusy(OSError):
+    """另一进程正在处理这一会话。"""
+
+
+@contextmanager
+def session_lock(session_id: str, kind: str = "turn"):
+    """操作系统持有的非阻塞锁，进程崩溃后自动释放。每轮与短写入分别加锁。"""
+    path = auxiliary_path(session_id, f"locks-{kind}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+
+            if not stream.tell():
+                stream.write(b"0")
+                stream.flush()
+            stream.seek(0)
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise SessionBusy("会话正被另一个终端使用") from exc
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise SessionBusy("会话正被另一个终端使用") from exc
+        yield  # 文件关闭时释放锁。保留锁文件，避免锁在不同的文件上。
 
 
 def _serialize(messages: list[ModelMessage]) -> str:
@@ -81,9 +139,14 @@ def rewrite_messages(
     save_checkpoints: Callable[[], object] | None = None,
 ) -> None:
     """回退和压缩共用这一提交顺序。检查点写入失败时恢复原始 JSONL。"""
-    path = session_file(session_id)
+    with session_lock(session_id, "write"):
+        _rewrite(session_file(session_id), messages, expected, save_checkpoints)
+
+
+def _rewrite(path: Path, messages, expected, save_checkpoints):
+    _check_regular(path)
     previous = path.read_bytes() if path.exists() else None
-    if expected is not None and previous is not None:
+    if expected is not None:
         # 另一终端可能已回退到第一轮之前，此时空文件也代表一次有效修改。
         current = _parse_history(previous) if previous else []
         if _serialize(current) != _serialize(expected):
@@ -161,7 +224,9 @@ def load_archive(session_id: str, name: str, digest: str) -> list[ModelMessage]:
 
 def load_history(session_id: str) -> list[ModelMessage]:
     """还原可直接传给 agent.iter 的完整请求和响应，包括历史图片。"""
-    return _parse_history(session_file(session_id).read_bytes())
+    path = session_file(session_id)
+    _check_regular(path)
+    return _parse_history(path.read_bytes())
 
 
 def _parse_history(data: bytes) -> list[ModelMessage]:
@@ -210,18 +275,52 @@ def list_sessions() -> list[tuple[str, datetime, str]]:
     sessions = []
     for path in project_dir().glob("*.jsonl"):
         try:
+            session_file(path.stem)
+            _check_regular(path)
             modified = datetime.fromtimestamp(path.stat().st_mtime)
             prompt = first_prompt(path)
         except (OSError, ValueError):
             # 空文件、无权限或损坏的首行不影响其他会话。
             continue
         sessions.append((path.stem, modified, prompt))
+    # 第一轮结束前被中断，可能还没有主 JSONL。
+    known = {sid for sid, _, _ in sessions}
+    for path in (project_dir() / "recovery").glob("*.json"):
+        if path.stem in known:
+            continue
+        try:
+            auxiliary_path(path.stem, "recovery")
+            modified = datetime.fromtimestamp(path.stat().st_mtime)
+            meta = json.loads(path.read_bytes())
+            title = meta.get("prompt", "")
+            if isinstance(title, str) and title:
+                sessions.append((path.stem, modified, "[未完成] " + title))
+        except (ValueError, OSError, AttributeError):
+            continue
     return sorted(sessions, key=lambda item: item[1], reverse=True)
 
 
-def append_messages(session_id: str, messages: list[ModelMessage]) -> None:
-    """主会话写入项目目录下的 JSONL，供 /resume 选择。"""
-    _append_jsonl(session_file(session_id), messages)
+def append_messages(
+    session_id: str, messages: list[ModelMessage], *, expected: list[ModelMessage] | None = None,
+) -> None:
+    """持锁校验磁盘前缀后原子追加。补写只允许接在上次已确认保存的历史之后。"""
+    with session_lock(session_id, "write"):
+        path = session_file(session_id)
+        _check_regular(path)
+        before = path.read_bytes() if path.exists() else b""
+        if expected is not None:
+            canonical = before.replace(b"\r\n", b"\n")
+            prefix = _serialize(expected).encode("utf-8")
+            if canonical != prefix:
+                current = _parse_history(before) if before else []
+                if _serialize(current) == _serialize(expected + messages):
+                    return  # 上次替换已完成，但进程还没确认写入结果。
+                if _serialize(current).encode("utf-8") != prefix:
+                    raise ValueError("会话文件已被外部修改")
+        if messages:
+            if before and not before.endswith(b"\n"):
+                before += b"\n"
+            atomic_write(path, before + _serialize(messages).encode("utf-8"))
 
 
 def _subagent_path(session_id: str, job_id: str, suffix: str) -> Path:

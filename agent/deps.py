@@ -10,6 +10,7 @@ from background_jobs import Job, JobRegistry, MonitorBatch
 from file_history import FileHistory
 from tasks_store import TasksStore
 from .file_state import ReadFileState
+from .resilience import TurnGuard
 
 
 @dataclass(frozen=True, repr=False)
@@ -40,6 +41,8 @@ class AgentDeps:
     plan_cancelled: bool = False
     # 每次主请求替换整个快照，已派出的 fork 继续使用它取到的那一份。
     cache_safe_params: CacheSafeParams | None = field(default=None, repr=False)
+
+    guard: TurnGuard = field(default_factory=TurnGuard)
 
     def collect_job_notifications(self) -> list[Job | MonitorBatch]:
         if self.job_registry is None:
