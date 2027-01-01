@@ -56,7 +56,7 @@ class FileToolTests(unittest.TestCase):
         before = state.get(self.path)["timestamp"]
         self.file.write_bytes(b"external")
         os.utime(self.file, ns=(before, before + 2_000_000_000))
-        self.assertEqual(state.stale_paths(), [self.path])
+        self.assertEqual(state.stale_paths(), [str(self.file.resolve())])
         self.assertEqual(state.stale_paths(), [])
         self.assertEqual(state.get(self.path)["timestamp"], before)
         self.assertEqual(state.get(self.path)["content"], "original")

@@ -43,6 +43,25 @@ class WorkspaceTests(unittest.TestCase):
             read_file_state=self.files, file_history=self.history,
         ))
 
+    @unittest.skipUnless(os.name == "nt", "Windows 8.3 短名")
+    def test_windows_alias_of_parent_does_not_hide_a_new_path(self):
+        import ctypes
+        from workspace_access import long_path
+
+        parent = Path("directory with spaces").absolute()
+        parent.mkdir()
+        buf = ctypes.create_unicode_buffer(32768)
+        size = ctypes.windll.kernel32.GetShortPathNameW(str(parent), buf, len(buf))
+        if not size or "~" not in buf.value:
+            self.skipTest("此卷未启用 8.3 文件名")
+        alias = Path(buf.value)
+        self.assertEqual(long_path(alias / "new" / "missing"), parent / "new" / "missing")
+        log = alias / "command.log"
+        log.write_text("长短路径一致", encoding="utf-8")
+        job = Job(id="b12345678", kind="shell", description="test", log_path=log)
+        self.ctx.deps.job_registry = SimpleNamespace(get=lambda _: job)
+        self.assertEqual(read_command_output(self.ctx, job.id), "长短路径一致")
+
     def test_outside_requires_single_manual_review_and_secrets_are_blocked(self):
         args = {"path": str(self.outside)}
         for mode in permissions.MODES:

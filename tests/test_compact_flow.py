@@ -33,7 +33,7 @@ def contents(messages):
 
 class CompactFlowTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        root = Path(self.enterContext(TemporaryDirectory()))
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.enterContext(chdir(root))
         self.enterContext(patch.object(session, "STORAGE_ROOT", root / "projects"))
         self.enterContext(patch.object(tasks_store, "_data_root", return_value=root))
@@ -93,6 +93,33 @@ class CompactFlowTests(unittest.IsolatedAsyncioTestCase):
     def assert_current(self, cp):
         self.assertIsNone(cp.archive_name)
         self.assertIsNone(cp.archive_digest)
+
+    @unittest.skipUnless(os.name == "nt", "Windows 8.3 目录别名")
+    async def test_short_project_path_preserves_reads_and_excludes_memory(self):
+        import ctypes
+        from memory import store
+
+        project = Path.cwd() / "project with long name"
+        project.mkdir()
+        buf = ctypes.create_unicode_buffer(32768)
+        count = ctypes.windll.kernel32.GetShortPathNameW(str(project), buf, len(buf))
+        if not 0 < count < len(buf) or Path(buf.value) == project:
+            self.skipTest("当前卷没有为测试目录生成短名")
+        alias = Path(buf.value)
+        self.enterContext(chdir(alias))
+        self.enterContext(patch.object(session, "STORAGE_ROOT", alias / "projects"))
+        self.state = main.SessionState()
+        (project / "config.py").write_text("PORT = 8000", encoding="utf-8")
+        store.ensure_memory_dir()
+        memory = store.memory_dir() / "saved.md"
+        short_memory = alias / memory.relative_to(project)
+        self.assertTrue(store.is_memory_path(short_memory))
+        await self.write("读取 @config.py 并保存记忆", str(short_memory), "项目约定")
+        self.assertNotIn(str(memory), self.state.file_history.versions)
+        await main.handle_command("/compact", self.state)
+        self.assertIn("PORT = 8000", contents(self.state.history))
+        with chdir(project):
+            self.assertEqual(session.load_history(self.state.session_id), self.state.history)
 
     async def test_manual_compact_resume_follow_up_and_rewind(self):
         state = self.state

@@ -16,7 +16,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Literal
 
-from job_storage import JobLog, load_jobs, save_job
+from job_storage import JobLog, load_jobs, save_job, windows_process_active
 from privacy import redact, sanitize
 from settings import env_int
 
@@ -181,12 +181,17 @@ def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
         return
     if os.name == "nt":
         taskkill = Path(os.environ["SystemRoot"]) / "System32" / "taskkill.exe"
-        result = subprocess.run(
-            [str(taskkill), "/F", "/T", "/PID", str(proc.pid)],
-            capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5,
-        )
-        if result.returncode and proc.returncode is None:
-            raise OSError(f"无法终止进程树（taskkill 返回 {result.returncode}）")
+        try:
+            result = subprocess.run(
+                [str(taskkill), "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=5,
+            )
+            if result.returncode:
+                raise OSError(f"无法终止进程树（taskkill 返回 {result.returncode}）")
+        except (OSError, subprocess.TimeoutExpired):
+            # 命令可能在 taskkill 启动前自行退出，而 asyncio 的退出回调还在排队。
+            if proc.returncode is None and windows_process_active(proc.pid, wait_ms=100):
+                raise
     else:
         try:
             os.killpg(proc.pid, signal.SIGKILL)

@@ -9,6 +9,7 @@ from pathlib import Path
 from pydantic_ai.messages import ToolCallPart, ToolReturnPart
 
 import session
+from workspace_access import long_path
 
 MAX_INDEX_LINES = 200
 MAX_INDEX_BYTES = 25_000
@@ -53,7 +54,7 @@ def is_memory_path(path: str | Path) -> bool:
         # Windows 备用数据流（文件名:流名）和设备名称不能当作记忆。
         if ":" in target.name or (hasattr(os.path, "isreserved") and os.path.isreserved(target.name)):
             return False
-        if target.absolute().parent != memory_dir().absolute() or not is_safe_memory_dir():
+        if long_path(target.parent) != memory_dir() or not is_safe_memory_dir():
             return False
         try:
             info = target.lstat()

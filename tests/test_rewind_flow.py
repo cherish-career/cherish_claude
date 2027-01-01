@@ -25,7 +25,7 @@ with patch.dict(os.environ, API_KEY="offline-test"):
 
 class RewindFlowTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        root = Path(self.enterContext(TemporaryDirectory()))
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.enterContext(chdir(root))
         self.enterContext(patch.object(session, "STORAGE_ROOT", root / "projects"))
         self.enterContext(patch.object(tasks_store, "_data_root", return_value=root))
@@ -88,6 +88,8 @@ class RewindFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.config.read_bytes(), b"PORT = 9000\r\n")
         self.assertTrue(self.new_file.exists())
+        self.assertEqual(saved.read_text(encoding="utf-8"), "项目约定")
+        self.assertNotIn(str(saved.resolve()), state.file_history.versions)
         await main.handle_command("/new", state)
         self.assertFalse(state.file_history.checkpoints)
         with patch("ui.commands.questionary.select") as select_session:

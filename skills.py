@@ -3,12 +3,13 @@ import json
 import re
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from settings import env_int
 from pathlib import Path
 from typing import BinaryIO
 
 from pydantic_ai.exceptions import ModelRetry
 
+from settings import env_int
+from workspace_access import long_path
 
 USER_SKILLS_DIR = Path.home() / ".my-claude-code" / "skills"
 PROJECT_SKILLS_SUBDIR = Path(".my-claude-code") / "skills"
@@ -80,7 +81,7 @@ def _cached_header(path: Path, modified: int, size: int, inode: int):
 
 def _scan_root(root: Path, source: str) -> list[SkillInfo]:
     """只扫描一级子目录，忽略损坏的条目以及指向其他目录的链接。"""
-    root = root.absolute()
+    root = long_path(root)
     try:
         if root.resolve(strict=True) != root:
             return []

@@ -94,3 +94,23 @@ def command_access(command: str) -> str:
         if outcome == "ask":
             decision = "ask"
     return decision
+
+
+def long_path(path: Path) -> Path:
+    """展开 Windows 8.3 短名，不跟随符号链接或联接。保留尚未创建的后缀。"""
+    path = path.absolute()
+    if os.name != "nt" or "~" not in str(path) or path.drive.startswith("\\"):
+        return path
+    import ctypes
+
+    expand = ctypes.windll.kernel32.GetLongPathNameW
+    buf = ctypes.create_unicode_buffer(32768)
+    current = path
+    while "~" in str(current):
+        count = expand(str(current), buf, len(buf))
+        if 0 < count < len(buf):
+            return Path(buf.value) / path.relative_to(current)
+        if current == current.parent:
+            break
+        current = current.parent
+    return path

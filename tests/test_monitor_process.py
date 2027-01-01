@@ -24,16 +24,18 @@ while not Path(__file__).with_name("release").exists() and time.monotonic() < de
 
 class MonitorProcessTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.enterContext(patch.object(background_jobs, "JOBS_ROOT", self.root / "jobs"))
         self.registry = background_jobs.JobRegistry("monitor-session")
         self.release = self.root / "release"
         self.addAsyncCleanup(self.cleanup_jobs)
 
     async def cleanup_jobs(self):
-        self.release.touch()
-        await asyncio.to_thread(self.registry.shutdown)
-        await asyncio.wait_for(self.registry.drain(), 6)
+        try:
+            await asyncio.to_thread(self.registry.shutdown)
+        finally:
+            self.release.touch()
+            await asyncio.wait_for(self.registry.drain(), 6)
 
     def command(self, source):
         worker = self.root / "monitor worker.py"

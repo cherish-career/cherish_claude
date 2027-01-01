@@ -28,7 +28,7 @@ class MentionFlowTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(permissions, "state", permissions.PermissionState()))
         self.approve = self.enterContext(patch("permissions.prompt_approval", return_value="once"))
         self.enterContext(redirect_stdout(io.StringIO()))
-        self.config = root / "config.py"
+        self.config = root.resolve() / "config.py"
         self.config.write_bytes(b"PORT = 8000\r\nDEBUG = False\r\n")
         self.state = main.SessionState()
 

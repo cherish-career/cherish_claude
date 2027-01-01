@@ -14,7 +14,7 @@ import permissions
 from background_jobs import Job, decode_log
 from privacy import redact
 from settings import env_int
-from workspace_access import command_access
+from workspace_access import command_access, long_path
 from ..deps import AgentDeps
 
 FOREGROUND_TIMEOUT = env_int("COMMAND_TIMEOUT", 10)
@@ -34,7 +34,7 @@ def _output_page(job: Job, offset: int) -> str:
     target = job.log_path
     info = target.lstat()
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-            or target.resolve() != target.absolute()):
+            or target.resolve() != long_path(target)):
         raise OSError("日志路径已改变")
     size = env_int("SHELL_PAGE_BYTES", 24_000, 4)
     with target.open("rb") as stream:

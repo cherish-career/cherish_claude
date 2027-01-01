@@ -10,6 +10,8 @@ from threading import RLock
 
 from pydantic_ai.exceptions import ModelRetry
 
+from workspace_access import long_path
+
 # 一把可重入锁串行化主 Agent、子 Agent 和记忆工具的版本复核与提交。
 # 会话自身的 FileHistory 锁只能保护单个会话。
 FILE_WRITES = RLock()
@@ -80,7 +82,8 @@ class ReadFileState:
             _, version = read_versioned(path)
         key = _key(path)
         self._state[key] = {
-            "path": os.path.abspath(path),
+            # 仅展开 Windows 短名，让压缩恢复仍能识别链接和目录联接。
+            "path": str(long_path(Path(os.path.abspath(path)))),
             "content": content,
             "timestamp": version[0],
             "digest": version[1],

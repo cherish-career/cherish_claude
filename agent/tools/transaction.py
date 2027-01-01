@@ -8,7 +8,7 @@ from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ModelRetry
 from typing_extensions import TypedDict
 
-from workspace_access import path_allowed
+from workspace_access import long_path, path_allowed
 from ..deps import AgentDeps
 from ..file_state import FILE_WRITES, read_versioned, save_versioned
 from .file import _checked_file
@@ -35,7 +35,7 @@ def _prepare(state, files: list[ProposedFile]) -> list[_Write]:
     changes = []
     touched = set()
     for item in files:
-        target = Path(item["path"]).absolute()
+        target = long_path(Path(item["path"]))
         if (not path_allowed(target) or target.resolve() != target
                 or target in touched or not target.parent.is_dir()):
             raise ModelRetry("请检查目标文件的目录、权限和重复路径，事务不支持链接")

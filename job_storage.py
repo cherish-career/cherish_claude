@@ -90,17 +90,26 @@ def _active(pid: int) -> bool:
             return True
         except ProcessLookupError:
             return False
+    return windows_process_active(pid)
+
+
+def windows_process_active(pid: int, wait_ms: int = 0) -> bool:
+    """进程退出后句柄仍可能有效。检查退出信号，无法查询时保守视为存活。"""
     import ctypes
     from ctypes import wintypes
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.restype = wintypes.HANDLE
     kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-    if handle:
+    handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER 表示 PID 不存在。
+    try:
+        return kernel.WaitForSingleObject(handle, wait_ms) != 0  # WAIT_OBJECT_0 表示已退出。
+    finally:
         kernel.CloseHandle(handle)
-        return True
-    return ctypes.get_last_error() == 5  # 无权限时不能假定任务已退出。
 
 
 def load_jobs(directory: Path):

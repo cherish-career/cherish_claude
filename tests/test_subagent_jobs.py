@@ -14,14 +14,16 @@ import background_jobs
 
 class SubagentJobTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory())) / "jobs"
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve() / "jobs"
         self.enterContext(patch.object(background_jobs, "JOBS_ROOT", self.root))
         self.registry = background_jobs.JobRegistry("parent")
         self.addAsyncCleanup(self.cleanup_jobs)
 
     async def cleanup_jobs(self):
-        self.registry.shutdown()
-        await asyncio.wait_for(self.registry.drain(), 5)
+        try:
+            await asyncio.to_thread(self.registry.shutdown)
+        finally:
+            await asyncio.wait_for(self.registry.drain(), 5)
 
     async def test_parallel_agents_report_independently_and_wait_for_confirmation(self):
         started = asyncio.Event()

@@ -17,12 +17,12 @@ ARCHIVE_B = ("demo-20261231-120001-bbbbbbbbbbbb.jsonl", "b" * 64)
 
 class FileHistoryTests(unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(TemporaryDirectory()))
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.enterContext(chdir(root))
         self.enterContext(patch.object(session, "STORAGE_ROOT", root / "projects"))
         self.fh = FileHistory("demo")
-        self.config = Path.cwd() / "配置.py"
-        self.note = Path.cwd() / "notes.txt"
+        self.config = root / "配置.py"
+        self.note = root / "notes.txt"
         self.original = b"\xef\xbb\xbfPORT = 8000\r\n"
         self.config.write_bytes(self.original)
 

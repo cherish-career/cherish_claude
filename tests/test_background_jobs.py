@@ -36,7 +36,8 @@ raise SystemExit(int(sys.argv[1]))
 
 class BackgroundJobTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        # Windows CI 的 TEMP 可能是 8.3 短路径，日志目录按真实路径创建。
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.enterContext(patch.object(background_jobs, "JOBS_ROOT", self.root / "jobs"))
         self.registry = background_jobs.JobRegistry("test-session")
         self.ctx = SimpleNamespace(deps=SimpleNamespace(job_registry=self.registry))
@@ -46,9 +47,11 @@ class BackgroundJobTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.cleanup_jobs)
 
     async def cleanup_jobs(self):
-        self.release.touch()
-        self.registry.shutdown()
-        await self.registry.drain()
+        try:
+            await asyncio.to_thread(self.registry.shutdown)
+        finally:
+            self.release.touch()
+            await asyncio.wait_for(self.registry.drain(), 6)
 
     def command(self, code=0):
         args = [sys.executable, str(self.worker), str(code)]
@@ -178,3 +181,22 @@ class BackgroundJobTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((foreground.status, background.status), ("killed", "killed"))
         self.assertEqual(self.registry.shutdown(), 0)
         self.assertFalse(self.registry.pending_notifications())
+
+
+@unittest.skipUnless(os.name == "nt", "Windows taskkill 退出竞态")
+class WindowsShutdownTests(unittest.TestCase):
+    def test_exit_before_asyncio_callback_is_not_a_kill_failure(self):
+        # 保持 Popen 句柄有效，模拟 asyncio 尚未更新 returncode 的间隙。
+        with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+            child.wait(timeout=5)
+            stale = SimpleNamespace(pid=child.pid, returncode=None)
+            with patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=128)):
+                background_jobs._kill_process_tree(stale)
+
+    def test_live_process_still_reports_taskkill_failure(self):
+        with (
+            patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=1)),
+            patch.object(background_jobs, "windows_process_active", return_value=True),
+            self.assertRaisesRegex(OSError, "taskkill"),
+        ):
+            background_jobs._kill_process_tree(SimpleNamespace(pid=12345, returncode=None))

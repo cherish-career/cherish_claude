@@ -15,6 +15,7 @@ from uuid import uuid4
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelResponse, ToolCallPart
 
 import images
+from workspace_access import long_path
 
 STORAGE_ROOT = Path.home() / ".my-claude-code" / "projects"
 
@@ -27,7 +28,17 @@ def sanitize_path(path: str) -> str:
 
 
 def project_dir() -> Path:
-    return STORAGE_ROOT / sanitize_path(str(Path.cwd()))
+    # Windows 同一目录可能通过 8.3 短名进入。根目录和项目标识统一用长名，
+    # 保留原有短名会话的位置，不解析项目目录内的链接。
+    root = long_path(STORAGE_ROOT)
+    cwd = Path.cwd()
+    expanded = long_path(cwd)
+    directory = root / sanitize_path(str(expanded))
+    if cwd != expanded and not directory.exists():
+        previous = root / sanitize_path(str(cwd))
+        if previous.is_dir():
+            return previous
+    return directory
 
 
 def new_session_id() -> str:
