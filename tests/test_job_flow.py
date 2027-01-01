@@ -336,3 +336,19 @@ class JobFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state.job_registry.pending_notifications(), [restored])
         self.assertFalse(self.state.job_registry.pending_notifications(idle=True))
         self.assertTrue(job.log_path.is_file())
+
+    async def test_neither_history_nor_journal_saved_does_not_ack(self):
+        job = await self.jobs.spawn_shell("echo queued")
+        await self.jobs.drain()
+
+        async def stream(messages, info):
+            yield "received"
+
+        with (
+            main.agent.override(model=FunctionModel(stream_function=stream)),
+            patch.object(session, "append_messages", side_effect=PermissionError),
+            patch.object(self.state.storage, "_save", side_effect=PermissionError),
+        ):
+            await main.run_agent_loop("summary", self.state, is_system=True)
+        self.assertFalse(job.notified)
+        self.assertIn(job, self.jobs.pending_notifications())

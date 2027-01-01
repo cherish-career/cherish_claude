@@ -3,7 +3,7 @@ import io
 import json
 import os
 import unittest
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,6 +22,7 @@ with patch.dict(os.environ, API_KEY="offline-test"):
 class SessionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(chdir(root))
         self.path = root / "a.txt"
         self.path.write_text("文件内容", encoding="utf-8")
         self.enterContext(patch.object(session, "STORAGE_ROOT", root))
@@ -120,7 +121,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.state, original)
         with session.session_file(sid).open("a", encoding="utf-8") as f:
             f.write('{"kind":')
-        await self.resume(sid)
+        with patch("ui.commands.questionary.confirm") as repair:
+            repair.return_value.ask_async = AsyncMock(return_value=False)
+            await self.resume(sid)
         self.assertIs(self.state.read_file_state, reads)
         self.assertIsNotNone(reads.get(str(self.path)))
         self.assertEqual(permissions.state.session_allowed, {"write_file"})

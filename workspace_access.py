@@ -74,6 +74,10 @@ def command_access(command: str) -> str:
             arg = arg.partition("=")[2].strip("\"'")
         if arg.startswith("@"):
             arg = arg[1:]
+        if "://" in arg:
+            # URL 不是 Windows 文件名，不对其 stat，也不自动批准网络操作。
+            decision = "ask"
+            continue
         if not arg or arg.startswith("-") or any(c in arg for c in "<|>&;"):
             continue
         # Windows 的 dir 使用 /b 等开关，不把它们当成绝对路径。

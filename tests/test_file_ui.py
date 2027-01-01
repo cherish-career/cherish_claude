@@ -2,6 +2,8 @@
 import os
 import unittest
 from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
 from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturnPart
@@ -47,6 +49,10 @@ class FileUiTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("✔", self.render(part))
 
     async def test_new_resume_and_cancel_reset_only_on_switch(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch("session.STORAGE_ROOT", root / "history"))
+        self.enterContext(patch("tasks_store._data_root", return_value=root))
+        self.enterContext(patch("background_jobs.JOBS_ROOT", root / "jobs"))
         state = commands.SessionState()
         first = state.read_file_state
         edit = ToolCallPart("edit_file", {

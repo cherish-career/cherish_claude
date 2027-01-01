@@ -38,7 +38,7 @@ def retry_delay(error, attempt: int) -> float | None:
     if (not isinstance(error, ModelAPIError) or error.in_stream
             or attempt > env_int("RETRIES", 3, 0)):
         return None
-    wait = error.retry_after
+    wait = getattr(error, "retry_after", None)
     if isinstance(error, ModelHTTPError):
         if error.status_code != 429 and not 500 <= error.status_code < 600:
             return None

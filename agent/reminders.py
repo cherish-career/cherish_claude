@@ -1,4 +1,5 @@
 """构造发给模型的文件变更、任务进度提醒、后台任务通知和监控事件。"""
+import json
 import re
 from xml.sax.saxutils import escape
 
@@ -18,10 +19,12 @@ def _wrap(lines: list[str]) -> str:
 def build_reminder_text(state: ReadFileState) -> str | None:
     """只传路径，模型需要使用最新正文时再调用 read_file。"""
     stale = state.stale_paths()
-    if not stale:
+    missing = state.missing_paths()
+    if not stale and not missing:
         return None
     lines = ["以下文件在上次读取后发生了变化，已有内容可能过时。使用前请重新调用 read_file 读取。"]
-    lines.extend(f"- {path}" for path in stale)
+    lines.extend(f"- {escape(path)}" for path in stale)
+    lines.extend(f"- 已删除或移动，先核实路径再操作：{escape(path)}" for path in missing)
     return _wrap(lines)
 
 
@@ -44,12 +47,16 @@ def build_job_reminder_text(jobs: list[Job], *, announce: bool = True) -> str | 
     """仅为选中的任务构造通知，不确认送达，也不自动发送日志正文。"""
     blocks = []
     for job in jobs:
-        summary = job.summary()
+        summary = _clean_output(job.summary())
         if announce:
             color = "green" if job.status == "completed" else "red"
             console.print(f"● {job.id} {summary}", style=color, markup=False)
         # 子 Agent 报告可能包含代码和 XML 标签，只当作文本传递。
-        result = f"<result>{escape(job.result)}</result>\n" if job.kind == "agent" and job.result else ""
+        result = f"<result>{escape(_clean_output(job.result))}</result>\n" if job.result else ""
+        if job.report:
+            # 状态字段单独编码，模型生成的正文不能伪造子任务统计或关闭标签。
+            report = _clean_output(json.dumps(job.report, ensure_ascii=False))
+            result += f"<agent-report>{escape(report)}</agent-report>\n"
         blocks.append(
             "<task-notification>\n"
             f"<task-id>{job.id}</task-id>\n"
@@ -72,7 +79,7 @@ def build_monitor_event_text(batches: list[MonitorBatch], *, announce: bool = Tr
     blocks = []
     for batch in batches:
         description = _clean_output(batch.job.description)
-        events = _clean_output("\n".join(batch.events))
+        events = _clean_output("\n".join(batch.coalesced_events()))
         omitted = ""
         if batch.dropped:
             omitted = f"<dropped>另有 {batch.dropped} 条事件被省略，请缩小监控范围。</dropped>\n"

@@ -123,7 +123,7 @@ class SubagentFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("请用中文回答", instructions)
             self.assertNotIn("蓝松", instructions)
             self.assertNotIn("MEMORY.md", instructions)
-            self.assertEqual({t.name for t in tools}, {"read_file", "run_command"})
+            self.assertEqual({t.name for t in tools}, {"read_file", "glob", "grep", "run_command"})
         self.assertEqual(parent_notices[:2], [[], []])
         self.assertEqual(parent_notices[2], parent_notices[3])
         text, = notices(self.state.history)

@@ -211,7 +211,10 @@ async def pick_channel(
     header = FormattedText([("class:desc", f"{label}（{_age_text(cp.timestamp)}）\n")])
     if plan is not None:
         header.extend([("", "累计回退  "), *_summary(plan), ("", "\n")])
-    header.append(("class:desc", "任务、长期记忆和未跟踪文件保持不变。"))
+    if getattr(cp, "tasks", None) is None:
+        header.append(("class:desc", "旧检查点的任务、长期记忆和未跟踪文件保持不变。"))
+    else:
+        header.append(("class:desc", "回退对话会同时恢复待办和计划审批。长期记忆和未跟踪文件保持不变。"))
     if not conversation_available:
         header.append(("class:warning", "\n会话存档不可用，无法回退对话。"))
     code_available = plan is not None and not any(change.conflict for change in plan)

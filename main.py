@@ -3,10 +3,13 @@ from dataclasses import replace
 from inspect import isawaitable
 
 from pydantic_ai import Agent
-from pydantic_ai.exceptions import ModelHTTPError
+from pydantic_ai.exceptions import ModelAPIError, UsageLimitExceeded
+from agent.resilience import explain
 from pydantic_ai.messages import ModelRequest, PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta, UserPromptPart
 from pydantic_ai.usage import UsageLimits
-from pydantic_graph import End
+from agent.execution import drive_nodes
+from settings import env_int
+import plan_mode
 
 import compact
 import images
@@ -46,6 +49,8 @@ async def handle_command(user_input, state):
         console.print(f"未知命令：/{cmd_name}，输入 /help 查看可用命令\n", markup=False)
         return "continue"
     args = parts[1].strip() if len(parts) > 1 else ""
+    if cmd_name == "mcp":
+        await mcp_servers.prepare("/mcp")
     previous_jobs = getattr(state, "job_registry", None)
     result = command.handler(state, args) if command.takes_args else command.handler(state)
     if isawaitable(result):  # /resume 等待用户选择，/compact 和 /dream 等待模型完成。
@@ -73,7 +78,7 @@ def apply_result(state, result, injected):
     state.last_api_calls = list(api_call_log)
 
     try:
-        session.append_messages(state.session_id, new_messages)
+        state.flush_history()
     except (OSError, ValueError) as exc:
         console.print(
             f"会话保存失败（{type(exc).__name__}），本轮对话仅保留在内存中。",
@@ -105,7 +110,7 @@ async def inject_at_mentions(user_input, state, attachments=(), checkpoint_times
         )
     for path in skipped:
         reason = "图片格式" if images.is_image(path) else "UTF-8 编码"
-        console.print(f"未引用 @{path}，请确认文件路径、读取权限和{reason}。", style="yellow", markup=False)
+        console.print(f"未引用 @{path}，请检查路径、预算、权限和{reason}。", style="yellow", markup=False)
     if not messages and not image_files and not attachments:
         return []
     for path, image in image_files.items():
@@ -129,7 +134,7 @@ async def inject_at_mentions(user_input, state, attachments=(), checkpoint_times
 
 async def _run_nodes(
     user_input, state, show_partial, *, is_system=False, system_jobs=(),
-    attachments=(), checkpoint_timestamp=None,
+    attachments=(), checkpoint_timestamp=None, partial=None,
 ):
     """逐个推进 Agent 节点，在模型请求期间显示文本增量。"""
     api_call_log.clear()
@@ -145,37 +150,42 @@ async def _run_nodes(
     deps: AgentDeps = state.agent_deps()
     if not is_system:
         deps.pending_memories = await recall.inject_memories(user_input, state)
+    await mcp_servers.prepare(user_input if not is_system else "")
     deps.job_notifications = {update.id: update for update in system_jobs}
     async with agent.iter(
         prompt, message_history=state.history + injected, deps=deps,
         toolsets=mcp_servers.active_toolsets(),
-        # 不设请求上限：不传的话，pydantic-ai 默认一轮对话最多只能发 50 次请求
-        usage_limits=UsageLimits(request_limit=None),
+        usage_limits=UsageLimits(
+            request_limit=env_int("REQUESTS", 100), total_tokens_limit=env_int("TURN_TOKENS", 1_000_000),
+        ),
     ) as run:
-        # /btw 可读取主任务已经产生、尚未提交给 SessionState.history 的消息。
         state.live_run = run
-        node = run.next_node
 
-        while not isinstance(node, End):
-            printed_text = False
-            if Agent.is_model_request_node(node):
-                async with node.stream(run.ctx) as stream:
-                    printed_text = await print_text_stream(text_chunks(stream), show_partial)
+        async def before(node):
+            if not Agent.is_model_request_node(node):
+                return False
 
-            # 流结束后，框架会复用请求结果。这里推进到下一个节点。
-            ran_tools = Agent.is_call_tools_node(node)
-            node = await run.next(node)
+            async def capture(stream):
+                async for chunk in text_chunks(stream):
+                    if partial is not None:
+                        partial.append(chunk)
+                    yield chunk
 
-            if Agent.is_call_tools_node(node):
-                for part in node.model_response.parts:
+            async with node.stream(run.ctx) as stream:
+                return await print_text_stream(capture(stream), show_partial)
+
+        async def after(node, next_node, printed_text):
+            if Agent.is_call_tools_node(next_node):
+                for part in next_node.model_response.parts:
                     if printed_text and part.part_kind == "text":
-                        continue  # 这段文字已经显示过，仍要显示工具调用。
+                        continue
                     print_part(part)
-
-            elif ran_tools and Agent.is_model_request_node(node):
-                for part in node.request.parts:
+            elif Agent.is_call_tools_node(node) and Agent.is_model_request_node(next_node):
+                for part in next_node.request.parts:
                     if part.part_kind == "tool-return":
                         print_part(part)
+
+        await drive_nodes(run, before=before, after=after)
 
     state.cache_safe_params = deps.cache_safe_params
     return run.result, injected, deps.job_notifications
@@ -185,31 +195,37 @@ async def run_agent_loop(
     user_input, state, show_partial=None, *, is_system=False, system_jobs=(), attachments=(),
 ):
     """注入引用和记忆之前记下边界。即使之后中断，也能撤销已经写入的文件。"""
-    # 压缩会重建历史，必须先压缩再记录本轮检查点，当前问题留给主模型。
-    await compact.auto_compact_if_needed(state)
-    checkpoint_timestamp = None
-    if not is_system:
-        try:
-            state.file_history.make_checkpoint(len(state.history), user_input)
-            if attachments:
-                checkpoint_timestamp = state.file_history.checkpoints[-1].timestamp
-        except (OSError, ValueError):
-            console.print("无法保存本轮检查点，本轮无法单独回退。", style="yellow")
+    if not state.begin_turn(user_input, is_system=is_system):
+        return []
+    partial = []
     try:
-        result, injected, notifications = await _run_nodes(
-            user_input, state, show_partial, is_system=is_system, system_jobs=system_jobs,
-            attachments=attachments, checkpoint_timestamp=checkpoint_timestamp,
-        )
+        async with asyncio.timeout(env_int("TURN_TIMEOUT", 1200)):
+            await compact.auto_compact_if_needed(state)
+            checkpoint_timestamp = None
+            if not is_system:
+                try:
+                    state.make_checkpoint(user_input)
+                    if attachments:
+                        checkpoint_timestamp = state.file_history.checkpoints[-1].timestamp
+                except (OSError, ValueError):
+                    console.print("无法保存本轮检查点，本轮无法单独回退。", style="yellow")
+            result, injected, notifications = await _run_nodes(
+                user_input, state, show_partial, is_system=is_system, system_jobs=system_jobs,
+                attachments=attachments, checkpoint_timestamp=checkpoint_timestamp, partial=partial,
+            )
+            new_messages = apply_result(state, result, injected)
     except (Exception, asyncio.CancelledError):
-        # 失败轮次不会写入历史。下次要返回文件正文，不能让模型参考一条不存在的消息。
         state.read_file_state = ReadFileState()
+        state.interrupt_turn(partial_text="".join(partial))
         raise
+    else:
+        saved = state.finish_turn()
     finally:
         state.live_run = None
-    new_messages = apply_result(state, result, injected)
     # 只有整轮成功、消息进入会话历史后才确认。异常或取消会让未确认的任务留待下轮。
-    for update in notifications.values():
-        update.confirm_notification()
+    if saved:
+        for update in notifications.values():
+            update.confirm_notification()
     console.print()
     return new_messages
 
@@ -228,7 +244,7 @@ async def watch_jobs(state, repl):
     """审批和完成通知共用空闲入口。一次只让一个回调接管终端。"""
     while True:
         await asyncio.sleep(0.5)
-        if not repl.is_idle:
+        if not repl.is_idle or plan_mode.paused(getattr(state, "plan_file", None)):
             continue
         request = subagents.pop_pending_approval()
         if request is None:
@@ -250,6 +266,7 @@ def _confirm_project_stdio(name: str, command: str) -> bool:
 
 
 async def main():
+    permissions.start_session()
     try:
         store.ensure_memory_dir()
     except OSError:
@@ -257,7 +274,7 @@ async def main():
         memory_enabled = False
     else:
         memory_enabled = True
-    state = SessionState(model_name=MODEL_NAME)
+    state = SessionState(model_name=getattr(agent.model, "model_name", MODEL_NAME))
     print_welcome_banner("Coding Agent")
     try:
         custom = subagents.load_agent_types()
@@ -268,7 +285,7 @@ async def main():
             console.print("已加载自定义子 Agent：" + "、".join(t.name for t in custom), markup=False)
     available_skills = await asyncio.to_thread(skills.discover_skills)
     if available_skills:
-        names = "、".join(item.name for item in available_skills)
+        names = "、".join(item.name + ("（项目覆盖同名个人技能）" if item.overrides_user else "") for item in available_skills)
         console.print(f"发现 {len(available_skills)} 个 skill：{names}", style="dim", markup=False)
     repl = Repl(state)
 
@@ -292,11 +309,15 @@ async def main():
                 text, state, repl.show_partial, is_system=is_system, system_jobs=system_jobs,
                 attachments=attachments,
             )
-            if memory_enabled and not is_system and permissions.state.mode != permissions.PLAN:
+            if new_messages and memory_enabled and not is_system and permissions.state.mode != permissions.PLAN:
                 background.schedule(state, new_messages)
-        except ModelHTTPError as e:
-            # 服务端响应正文可能带有敏感信息，只显示状态码。
-            console.print(f"\n✗ 模型请求失败（HTTP {e.status_code}）\n", style="bold red")
+        except (ModelAPIError, UsageLimitExceeded, TimeoutError) as error:
+            console.print(f"\n✗ {explain(error)}\n", style="bold red", markup=False)
+        except ValueError as error:
+            if str(error).startswith("本轮图片"):
+                console.print(str(error), style="yellow", markup=False)
+            else:
+                raise
 
     progress = console.status("正在连接 MCP 服务…")
 
@@ -310,7 +331,7 @@ async def main():
 
     try:
         with progress:
-            summary = await mcp_servers.startup(confirm_stdio=confirm_stdio)
+            summary = await mcp_servers.startup(confirm_stdio=confirm_stdio, lazy=True)
         if summary:
             console.print(summary + "\n", markup=False)
         watcher = asyncio.create_task(watch_jobs(state, repl))

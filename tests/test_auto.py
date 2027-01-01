@@ -3,7 +3,7 @@ import io
 import json
 import os
 import unittest
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, Mock, patch
@@ -21,6 +21,7 @@ with patch.dict(os.environ, API_KEY="offline-test"):
 class AutoModeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(chdir(root))
         self.path = root / "test.txt"
         self.enterContext(patch("session.STORAGE_ROOT", root))
         self.enterContext(patch.object(models, "ALLOW_MODEL_REQUESTS", False))

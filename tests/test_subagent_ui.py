@@ -165,3 +165,35 @@ class SubagentUITests(unittest.IsolatedAsyncioTestCase):
             await self.poll()
             self.assertFalse(self.menus)
             self.assertFalse(gate.PENDING_APPROVALS)
+
+    async def test_cancelled_worker_closes_visible_menu_without_a_keystroke(self):
+        ctx = SimpleNamespace(deps=SimpleNamespace(subagent_job=self.job, subagent_type="general"))
+        call = ToolCallPart("run_command", {"command": "npm test"}, tool_call_id="cancel")
+        handler = AsyncMock()
+        async with self.terminal(AsyncMock()) as group:
+            self.pipe.send_text("未发出的草稿")
+            await self.wait_until(lambda: self.repl._buffer.text == "未发出的草稿")
+            worker = group.create_task(gate.check_sub_permission(
+                ctx, call=call, tool_def=None, args=call.args, handler=handler,
+            ))
+            await self.wait_until(lambda: gate.PENDING_APPROVALS)
+            await self.poll()
+            await self.wait_until(lambda: self.menus and self.menus[0].app.is_running)
+            worker.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await worker
+            await self.wait_until(lambda: self.repl.is_idle)
+            self.assertFalse(self.menus[0].app.is_running)
+            self.assertEqual(self.repl._buffer.text, "未发出的草稿")
+            self.assertFalse(gate.PENDING_APPROVALS)
+            handler.assert_not_awaited()
+
+    async def test_interrupt_visible_menu_denies_request_and_restores_input(self):
+        async with self.terminal(AsyncMock()):
+            result = self.request(self.job)
+            await self.poll()
+            await self.wait_until(lambda: self.menus and self.menus[0].app.is_running)
+            self.repl._task.cancel()
+            self.assertEqual(await result, "deny")
+            await self.wait_until(lambda: self.repl.is_idle)
+            self.assertFalse(self.menus[0].app.is_running)

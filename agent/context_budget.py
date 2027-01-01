@@ -49,7 +49,7 @@ def fit(messages, window: int, *, overhead=0, reads=None):
             if (part.part_kind == "tool-return" and part.tool_name not in
                     {"ask_user_question", "enter_plan_mode", "exit_plan_mode"}):
                 if isinstance(text, str) and len(text) > 500:
-                    key = (part.tool_name, sha256(text.encode()).digest())
+                    key = (part.tool_name, str(paths.get(part.tool_call_id)), sha256(text.encode()).digest())
                     if key in seen:
                         parts[j] = replace(part, content="[相同工具输出已保留在后续消息中]")
                     else:
@@ -84,7 +84,9 @@ def fit(messages, window: int, *, overhead=0, reads=None):
 async def bound_request(ctx, request_context):
     params = request_context.model_request_parameters
     tools = [(tool.name, tool.description, tool.parameters_json_schema) for tool in params.function_tools]
-    instructions = getattr(params, "instructions", None) or ""
+    instructions = getattr(params, "instructions", None) or [
+        m.instructions for m in request_context.messages if getattr(m, "instructions", None)
+    ]
     overhead = estimate(tools) + estimate(instructions)
     request_context.messages = fit(
         request_context.messages, context_window(request_context.model.model_name),

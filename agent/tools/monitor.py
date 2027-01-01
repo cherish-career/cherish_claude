@@ -24,7 +24,7 @@ async def monitor(
         command: 要监控的 shell 命令，末尾无需加 &。
         description: 每条通知中显示的简短监控说明。
         timeout: 超时秒数，必须为正整数，默认 300 秒。
-        persistent: 为 True 时忽略超时，最多运行到当前会话结束。
+        persistent: 为 True 时忽略本次指定的超时，仍受会话和监控总时限约束。
     """
     if not command.strip() or not description.strip():
         raise ModelRetry("请提供非空的监控命令和描述")

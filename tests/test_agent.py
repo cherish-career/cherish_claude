@@ -65,7 +65,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ModelHTTPError):
             await self.ask(*failures)
         self.assertEqual(len(self.requests), 4)
-        self.assertEqual(self.sleep.await_args_list, [call(1), call(2), call(4)])
+        self.assertEqual(self.sleep.await_count, 3)
+        for expected, (args, _) in zip((1, 2, 4), self.sleep.await_args_list):
+            self.assertTrue(expected <= args[0] <= 1.25 * expected)
         self.assertEqual(self.state.history, [])
         self.assertFalse(main.session.session_file(self.state.session_id).exists())
 
@@ -85,7 +87,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("开头结尾", self.output.getvalue())
 
     async def test_client_errors_do_not_retry(self):
-        for status in (401, 429):
+        for status in (401, 403):
             with self.subTest(status=status):
                 with self.assertRaises(ModelHTTPError):
                     await self.ask((ModelHTTPError(status, "offline"),))
@@ -189,3 +191,15 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ValueError", self.requests[1][0].content)
         self.assertIn("模拟异常", self.requests[1][0].content)
         self.assertEqual(self.state.history[-1].parts[0].content, "文件读取失败")
+
+    async def test_limit_respects_server_delay(self):
+        await self.ask((ModelHTTPError(429, "offline", headers={"retry-after": "7"}),), ("可用",))
+        self.sleep.assert_awaited_once_with(7)
+
+    async def test_repeated_tools_stop(self):
+        from pydantic_ai.exceptions import UsageLimitExceeded
+        steps = [({0: DeltaToolCall("task_list", "{}", tool_call_id=f"call-{i}")},) for i in range(4)]
+        with patch.dict(os.environ, CODING_AGENT_REPEAT_LIMIT="3"), self.assertRaises(UsageLimitExceeded):
+            await self.ask(*steps)
+        self.assertEqual(len(self.requests), 3)
+        self.assertIsNone(self.state.live_run)

@@ -1,12 +1,9 @@
-import asyncio
 import difflib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional
 
 import questionary
 from prompt_toolkit.application import in_terminal
-from pydantic_ai import BinaryContent
-from pydantic_ai.run import AgentRun
 from rich.markdown import Heading, Markdown
 from rich.markup import escape
 from rich.padding import Padding
@@ -20,14 +17,14 @@ import permissions
 import plan_mode
 import session
 import subagents
-from agent import AgentDeps, ReadFileState, agent
-from agent.deps import CacheSafeParams
-from background_jobs import JobRegistry
-from file_history import Checkpoint, FileHistory
-from memory import background, recall, store
-from tasks_store import TasksStore
+from agent import agent
+from privacy import redact
+from memory import background, store
 from .render import console, print_step, print_welcome_banner
 from .rewind import pick_channel, pick_checkpoint
+from . import session_commands
+from .session_commands import _pasted_images, cmd_new
+from .session_state import SessionState
 
 
 class LeftAlignedHeading(Heading):
@@ -45,51 +42,6 @@ Markdown.elements["heading_open"] = LeftAlignedHeading
 
 
 @dataclass
-class SessionState:
-    """
-    跨命令共享的会话状态，主循环把它传给每个命令处理函数。
-    """
-    history: list = field(default_factory=list)
-    input_tokens: int = 0
-    output_tokens: int = 0
-    model_name: str = ""
-    # 最近一轮 user input 触发的所有 model API 调用记录
-    last_api_calls: list = field(default_factory=list)
-    session_id: str = field(default_factory=session.new_session_id)
-    # 仅供当前会话内的文件工具共享，不持久化，也不在打印状态时展开文件内容。
-    read_file_state: ReadFileState = field(default_factory=ReadFileState, repr=False)
-    tasks_store: TasksStore = field(init=False, repr=False, compare=False)
-    job_registry: JobRegistry = field(init=False, repr=False, compare=False)
-    # 文件按项目保存，是否已注入则按会话去重。
-    surfaced_memories: set[str] = field(default_factory=set)
-    file_history: FileHistory = field(init=False, repr=False, compare=False)
-    pending_input: str = ""
-    pending_attachments: list[BinaryContent] = field(default_factory=list, repr=False)
-    compact_failures: int = 0
-    # 分支只使用当前会话的上下文。运行对象、请求快照和临时问答均不写入主会话。
-    live_run: AgentRun | None = field(default=None, repr=False, compare=False)
-    cache_safe_params: CacheSafeParams | None = field(default=None, repr=False, compare=False)
-    btw_exchanges: list[tuple[str, str]] = field(default_factory=list, repr=False)
-
-    def __post_init__(self):
-        # dataclass 先生成 session_id，再用它找到同一会话的任务目录。
-        self.tasks_store = TasksStore(self.session_id)
-        self.job_registry = JobRegistry(self.session_id)
-        self.file_history = FileHistory(self.session_id)
-
-    def agent_deps(self) -> AgentDeps:
-        """主对话和手动 /subtask 从同一份会话状态出发。每轮的通知、记忆等暂存区独立。"""
-        return AgentDeps(
-            read_file_state=self.read_file_state,
-            tasks_store=self.tasks_store,
-            file_history=self.file_history,
-            job_registry=self.job_registry,
-            plan_file=plan_mode.plan_file_path(self.session_id),
-            cache_safe_params=self.cache_safe_params,
-        )
-
-
-@dataclass
 class Command:
     name: str
     description: str
@@ -102,7 +54,7 @@ def _truncate(text, limit: int = 120) -> str:
     """
     截断并 escape，用于 tool 参数 / 返回值 / 用户输入这类可能过长的内容。
     """
-    text = str(images.describe(text)).strip()
+    text = redact(str(images.describe(text)).strip())
     text = text if len(text) <= limit else text[:limit] + "..."
     return escape(text)
 
@@ -248,19 +200,19 @@ def _print_file_op(part) -> bool:
         # 工具参数此时尚未经过框架校验。无效参数保留原始显示，交给框架纠错。
         if not all(isinstance(args.get(key), str) for key in fields):
             return False
-        path = escape(args["path"])
+        path = escape(redact(args["path"]))
         if is_edit:
-            preview = _preview_diff(args["old_string"], args["new_string"])
+            preview = _preview_diff(redact(args["old_string"]), redact(args["new_string"]))
             if args.get("replace_all") is True:
                 path += ", replace_all=true"
         else:
-            preview = _preview_numbered(args["content"])
+            preview = _preview_numbered(redact(args["content"]))
         print_step("[yellow]⏺ tool_call[/]", f"[yellow dim]{part.tool_name}({path})[/]\n{preview}")
         return True
     if part.part_kind == "tool-return" and part.tool_name == "read_file":
         if part.outcome != "success" or part.metadata or _file_error(part):
             return False
-        preview = _preview_numbered(str(images.describe(part.content)), numbered=True)
+        preview = _preview_numbered(redact(str(images.describe(part.content))), numbered=True)
         print_step("[magenta]✔ tool_return[/]", f"[magenta dim]read_file[/]\n{preview}")
         return True
     return False
@@ -285,6 +237,11 @@ def print_part(part) -> None:
 
 
 def cmd_exit(state: SessionState) -> bool:
+    try:
+        state.flush_history()
+    except (OSError, ValueError):
+        console.print("仍有未保存的对话，请检查会话存储后重试。", style="bold yellow")
+        return True
     console.print("再见 👋")
     return False
 
@@ -297,218 +254,21 @@ def cmd_help(state: SessionState) -> bool:
     return True
 
 
-def _swap_job_registry(state: SessionState, session_id: str) -> None:
-    """日志可保留，运行中的进程和未发送的通知不跨会话。"""
-    killed = state.job_registry.shutdown()
-    if killed:
-        console.print(f"已终止旧会话中 {killed} 个运行中的任务。", style="dim")
-    state.job_registry = JobRegistry(session_id)
-    state.cache_safe_params = None
-
-
-def cmd_new(state: SessionState) -> bool:
-    """换一个会话 ID，清空内存状态，保留旧会话文件。"""
-    session_id = session.new_session_id()
-    tasks_store = TasksStore(session_id)
-    file_history = FileHistory(session_id)
-    _swap_job_registry(state, session_id)
-    state.tasks_store = tasks_store
-    state.file_history = file_history
-    state.pending_input = ""
-    state.pending_attachments = []
-    state.compact_failures = 0
-    state.session_id = session_id
-    state.read_file_state = ReadFileState()
-    state.btw_exchanges = []
-    state.history.clear()
-    state.surfaced_memories.clear()
-    state.input_tokens = 0
-    state.output_tokens = 0
-    state.last_api_calls.clear()
-    permissions.state.session_allowed.clear()
-    console.print("已开启新会话\n")
-    return True
-
-
-def _summary_line(mtime, prompt: str) -> str:
-    prompt = " ".join(prompt.split())
-    if len(prompt) > 50:
-        prompt = prompt[:50] + "..."
-    return f"{mtime:%m-%d %H:%M}  {prompt}"
-
-
-def _replace_history(state: SessionState, history: list, *, session_id: str | None = None) -> None:
-    """恢复会话或回退对话后，从保留的消息重建派生状态。"""
-    tokens = compact.total_tokens(history)
-    surfaced = recall.surfaced_in(history)
-    if session_id is not None:
-        # 先校验目标历史，旧命令顺利终止后才切换。/rewind 沿用本会话的注册表。
-        _swap_job_registry(state, session_id)
-        state.session_id = session_id
-    state.input_tokens, state.output_tokens = tokens
-    state.history = history
-    # 回退对话时也要忘记之后的临时问答。旧请求即便刚好结束也只会写入旧列表。
-    state.btw_exchanges = []
-    state.surfaced_memories = surfaced
-    state.compact_failures = 0
-    state.last_api_calls.clear()
-    state.read_file_state = ReadFileState()
-
-
 async def cmd_resume(state: SessionState) -> bool:
-    """选择历史会话，恢复上下文和用量，再回放已经保存的消息。"""
-    try:
-        sessions = session.list_sessions()
-        if not sessions:
-            console.print("当前项目没有可恢复的历史会话\n")
-            return True
-        choices = [
-            questionary.Choice(title=f"{sid[:8]}  {_summary_line(mtime, prompt)}", value=sid)
-            for sid, mtime, prompt in sessions
-        ]
-        # 暂停常驻输入框，把键盘交给会话菜单。
-        async with in_terminal():
-            selected = await questionary.select(
-                "选择会话", choices=choices, instruction="（↑↓ 移动，回车恢复，Ctrl+C 取消）"
-            ).ask_async()
-        if selected is None:
-            return True
-        # 读取和校验都成功后才切换，取消或文件损坏时保留当前会话。
-        history = session.load_history(selected)
-        tasks_store = TasksStore(selected)
-        file_history = FileHistory(selected)
-        _replace_history(state, history, session_id=selected)
-    except (EOFError, KeyboardInterrupt):
-        return True
-    except (OSError, ValueError):
-        console.print("无法恢复会话，请检查会话文件和后台命令。当前会话未切换。\n", style="bold yellow")
-        return True
-
-    state.tasks_store = tasks_store
-    state.file_history = file_history
-    state.pending_input = ""
-    state.pending_attachments = []
-    permissions.state.session_allowed.clear()  # 只有成功恢复时才清除会话授权。
-
-    console.print(f"\n已恢复会话 {selected[:8]}，共 {len(history)} 条消息\n", markup=False)
-    for msg in history:
-        if (msg.metadata or {}).get("compact_summary") and msg.kind == "response":
-            compact.print_summary(msg.text or "")
-            continue
-        if (msg.metadata or {}).get("is_meta"):
-            continue  # 记忆和其他自动提醒保留在历史里，回放时不当作用户提问。
-        for part in msg.parts:
-            print_part(part)
-    return True
-
-
-def _pasted_images(message, cp: Checkpoint) -> list[BinaryContent]:
-    """只回填当时粘贴的附件，@ 路径在再次提交时从磁盘读取。"""
-    meta = message.metadata or {}
-    # 失败的提问和下一轮成功提问可能具有相同的历史下标，不能取走下一轮的图片。
-    if meta.get("checkpoint_timestamp") != cp.timestamp or meta.get("is_meta"):
-        return []
-    indices = meta.get("pasted_image_indices")
-    if not isinstance(indices, list) or not message.parts or message.parts[0].part_kind != "user-prompt":
-        return []
-    content = message.parts[0].content
-    if not isinstance(content, (list, tuple)):
-        return []
-    attachments = []
-    for number, position in enumerate(indices, 1):
-        if type(position) is not int or not 0 <= position < len(content):
-            return []
-        image = content[position]
-        if not isinstance(image, BinaryContent) or not image.is_image or f"[Image #{number}]" not in cp.prompt:
-            return []
-        attachments.append(image)
-    return attachments
-
-
-async def _history_before(state: SessionState, cp: Checkpoint) -> tuple[list, list[BinaryContent]]:
-    """从当前段或存档中截取目标前缀，并在截断前取出提问里的粘贴附件。"""
-    source = state.history
-    if cp.archive_name is not None:
-        source = await asyncio.to_thread(
-            session.load_archive, state.session_id, cp.archive_name, cp.archive_digest,
-        )
-    index = cp.history_index
-    if not 0 <= index <= len(source):
-        raise ValueError("检查点与会话历史不一致")
-    # 工具调用也是 response，在这里截断会丢掉与它配对的工具结果。
-    if index and (source[index - 1].kind != "response" or source[index - 1].tool_calls):
-        raise ValueError("检查点位于未完成的对话中")
-    attachments = _pasted_images(source[index], cp) if index < len(source) else []
-    return source[:index], attachments
+    return await session_commands.resume(state, print_part)
 
 
 async def cmd_rewind(state: SessionState) -> bool:
-    """选择提问前的检查点，再确认回退代码、对话或两者。"""
-    fh = state.file_history
-    if not fh.checkpoints:
-        console.print("暂无检查点，发送普通消息时会自动创建。\n")
-        return True
-    cp = await pick_checkpoint(fh)
-    if cp is None:
-        return True
-    try:
-        plan = await asyncio.to_thread(fh.diff_stats, cp)
-    except (OSError, ValueError):
-        plan = None  # 备份不可读时仍可只退对话。
-    conversation_available = True
-    if cp.archive_name is not None:
-        # 只检查选中的存档。即使存档丢失，独立保存的文件版本仍然可用。
-        try:
-            digest = await asyncio.to_thread(session.archive_digest, state.session_id, cp.archive_name)
-            conversation_available = digest == cp.archive_digest
-        except (OSError, ValueError):
-            conversation_available = False
-    channel = await pick_channel(cp, plan, conversation_available=conversation_available)
-    if channel is None or (channel != "code" and not conversation_available):
-        return True
-
-    if channel in ("conversation", "both"):
-        try:
-            # 菜单确认期间存档可能变化，先重新校验并读取，再动工作区文件。
-            remaining, attachments = await _history_before(state, cp)
-        except (OSError, ValueError):
-            console.print("检查点与会话或存档不一致，已取消回退。仍可尝试只退代码。\n", style="yellow")
-            return True
-
-    def save_conversation():
-        session.rewrite_messages(
-            state.session_id, remaining, expected=state.history,
-            save_checkpoints=lambda: fh.drop_from(cp),
-        )
-
-    # 先恢复文件，再截断对话。提交期间不中途切换协程。
-    try:
-        if channel == "conversation":
-            save_conversation()
-        elif channel in ("code", "both") and plan is not None:
-            fh.rewind_files(cp, plan, finish=save_conversation if channel == "both" else None)
-        else:
-            return True
-    except (OSError, ValueError):
-        console.print("回退失败，请检查文件、会话是否已变化及存储权限。当前对话未截断。\n", style="yellow")
-        return True
-    if channel in ("conversation", "both"):
-        _replace_history(state, remaining)
-        state.pending_input = cp.prompt
-        state.pending_attachments = attachments
-    else:
-        state.read_file_state = ReadFileState()
-        state.compact_failures = 0
-
-    label = {"both": "对话和代码", "conversation": "对话", "code": "代码"}[channel]
-    console.print(f"{label}已回退到所选提问之前。\n")
-    return True
+    return await session_commands.rewind(state, pick_checkpoint, pick_channel)
 
 
 async def cmd_compact(state: SessionState, args: str = "") -> bool:
     """允许用户指定本次摘要要保留的内容。"""
     try:
-        await compact.run_compact(state, custom_instructions=args)
+        with session.session_lock(state.session_id):
+            state.flush_history()
+            state.storage.verify(state.history)
+            await compact.run_compact(state, custom_instructions=args)
     except Exception as exc:
         # 不把可能含有对话正文或凭据的服务端报错打印出来。
         console.print(f"压缩失败（{type(exc).__name__}），保留原对话。\n", style="bold red")
@@ -525,6 +285,11 @@ def cmd_status(state: SessionState) -> bool:
         allowed += "（规划期间不生效）"
     if permissions.state.mode == permissions.PLAN or plan_file.exists():
         console.print(f"计划文件：       {plan_file}", markup=False)
+        try:
+            review = plan_mode.Review.load(plan_file).check_version(plan_file)
+            console.print(f"计划审批状态：   {review.status}（送审版本 {review.version}）")
+        except (OSError, ValueError):
+            console.print("计划审批状态不可用。", style="yellow")
     console.print(f"本会话放行工具： {allowed}", markup=False)
     console.print(f"会话 ID：        {state.session_id}", markup=False)
     console.print(f"历史消息条数：    {len(state.history)}")
@@ -575,7 +340,7 @@ def cmd_agents(state: SessionState) -> bool:
 
 
 def cmd_mcp(state: SessionState) -> bool:
-    """读取进程内的连接记录，不重新连接或请求模型。"""
+    """显示服务状态。/mcp 命令先触发按需连接。"""
     if not mcp_servers.RECORDS:
         console.print(
             f"未配置 MCP 服务。请在项目 .mcp.json 或 {mcp_servers.USER_CONFIG} 中添加。\n",
@@ -676,7 +441,11 @@ async def cmd_btw(state: SessionState, args: str = "") -> bool:
         console.print("当前会话还没有可复用的模型请求，请先正常发一条消息。\n")
         return True
     exchanges = state.btw_exchanges
-    answer = await btw.ask_side_question(question, messages, exchanges, saved)
+    state.side_request_running = True
+    try:
+        answer = await btw.ask_side_question(question, messages, exchanges, saved)
+    finally:
+        state.side_request_running = False
     if exchanges is state.btw_exchanges:
         console.print("[magenta]✦ btw[/]")
         console.print(Padding(Markdown(answer), (0, 0, 0, 2)))
@@ -694,12 +463,30 @@ async def cmd_subtask(state: SessionState, args: str = "") -> bool:
         console.print("当前会话还没有可复用的模型请求，请先正常发一条消息。\n")
         return True
     description = " ".join(task.split())[:30]
-    job = await fork.spawn_fork(agent, state.history, task, description, state.agent_deps())
+    try:
+        job = await fork.spawn_fork(agent, state.history, task, description, state.agent_deps())
+    except (OSError, ValueError):
+        console.print("无法派发后台任务，请检查 /jobs 中的排队任务及日志目录。", style="yellow")
+        return True
     console.print(f"已 fork 出 {job.id}，在后台执行：{task}\n", markup=False)
     return True
 
 
+def cmd_revoke(state: SessionState, args: str = "") -> bool:
+    permissions.revoke(args.strip())
+    console.print("已撤销指定工具授权。" if args.strip() else "已清空本会话的工具授权。")
+    return True
+
+
+def cmd_model(state: SessionState, args: str = "") -> bool:
+    from model_switch import cmd_model as switch_model
+
+    return switch_model(state, args)
+
+
 COMMANDS = {
+    "model": Command("model", "查看模型或切换同一服务商的模型", cmd_model, takes_args=True),
+    "revoke": Command("revoke", "撤销授权，可指定工具名，省略则清空", cmd_revoke, takes_args=True),
     "new": Command("new", "开启新会话", cmd_new),
     "resume": Command("resume", "恢复历史会话", cmd_resume),
     "rewind": Command("rewind", "选择提问（含压缩前），回退对话、代码或两者", cmd_rewind),

@@ -107,7 +107,9 @@ class RewindFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((state.input_tokens, state.output_tokens), tokens)
         self.assertEqual(state.surfaced_memories, {"old.md"})
         self.assertEqual(saved.read_text(encoding="utf-8"), "项目约定")
-        self.assertEqual(state.tasks_store.get("1").subject, "验证端口")
+        # 本轮新建的任务随对话回退。独立存储的长期记忆仍保留。
+        self.assertIsNone(state.tasks_store.get("1"))
+        self.assertEqual(tasks_store.TasksStore(sid).list(), [])
 
     async def test_code_only_keeps_conversation_and_checkpoints(self):
         await self.ask("创建说明", self.write)

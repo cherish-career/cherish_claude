@@ -51,7 +51,8 @@ class SubagentPermissionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(req.args, {"path": "report.md", "content": "通过"})
         req.future.set_result("always")
         self.assertEqual(await task, "执行成功")
-        self.assertEqual(permissions.compute_decision("write_file", {}), "allow")
+        self.assertEqual(permissions.compute_decision("write_file", {"path": "report.md"}), "allow")
+        self.assertEqual(permissions.compute_decision("write_file", {"path": "other.md"}), "ask")
         self.assertEqual(permissions.compute_decision("edit_file", {}), "ask")
         self.handler.assert_awaited_once_with(req.args)
 

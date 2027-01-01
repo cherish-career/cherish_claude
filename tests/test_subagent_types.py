@@ -43,9 +43,9 @@ class SubagentTypeTests(unittest.IsolatedAsyncioTestCase):
     async def test_builtins_expose_only_their_declared_tools_to_the_model(self):
         self.assertEqual(subagents.load_agent_types(), [])
         expected = {
-            "explore": {"read_file", "run_command"},
-            "plan": {"read_file", "run_command"},
-            "general": {"read_file", "run_command", "edit_file", "write_file"},
+            "explore": {"read_file", "glob", "grep", "run_command"},
+            "plan": {"read_file", "glob", "grep", "run_command"},
+            "general": {"read_file", "glob", "grep", "run_command", "edit_file", "write_file"},
         }
         self.assertEqual({item.name for item in subagents.list_agent_types()}, set(expected))
         self.assertIsNone(subagents.get_agent_type("unknown"))

@@ -2,8 +2,11 @@
 from pydantic_ai.direct import model_request
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 
+from agent.context_budget import estimate, fit
 from agent.deps import CacheSafeParams
+from agent.resilience import retry_request
 from fork import close_pending_tool_calls
+from settings import context_window, env_int
 
 STILL_RUNNING = "[还没有结果：这个调用还在主对话里执行]"
 BTW_REMINDER = (
@@ -14,25 +17,43 @@ BTW_REMINDER = (
 )
 
 
+def _recent(exchanges: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """按完整问答对取最近几轮，超出总字符预算时不切断问题和答案。"""
+    remaining = env_int("BTW_HISTORY_CHARS", 16000)
+    selected = []
+    for question, answer in reversed(exchanges[-env_int("BTW_HISTORY_TURNS", 8):]):
+        remaining -= len(question) + len(answer)
+        if remaining < 0:
+            break
+        selected.append((question, answer))
+    return selected[::-1]
+
+
 async def ask_side_question(
     question: str, messages: list[ModelMessage], exchanges: list[tuple[str, str]],
     saved: CacheSafeParams,
 ) -> str:
     """本会话之前成功的临时问答放在主对话副本后面，供用户连续追问。"""
     history = close_pending_tool_calls(messages, lambda call: STILL_RUNNING)
-    for previous_question, previous_answer in exchanges:
+    for previous_question, previous_answer in _recent(exchanges):
         history.append(ModelRequest(parts=[UserPromptPart(previous_question)]))
         history.append(ModelResponse(parts=[TextPart(previous_answer)]))
     history.append(ModelRequest(parts=[UserPromptPart(f"{BTW_REMINDER}\n\n{question}")]))
 
     # 复用工具定义以保持请求前缀稳定。direct API 只拿响应，不调度模型返回的工具。
-    response = await model_request(
-        saved.model, history,
+    params = saved.request_parameters
+    tools = [(tool.name, tool.description, tool.parameters_json_schema) for tool in params.function_tools]
+    history = fit(
+        history, context_window(saved.model.model_name),
+        overhead=estimate(tools) + estimate(getattr(params, "instructions", None)),
+    )
+    response = await retry_request(
+        model_request, saved.model, history,
         model_settings=saved.model_settings,
         model_request_parameters=saved.request_parameters,
     )
     if response.text and response.text.strip():
-        exchanges.append((question, response.text))
+        exchanges[:] = _recent([*exchanges, (question, response.text)])
         return response.text
     if response.tool_calls:
         return f"模型请求调用 {response.tool_calls[0].tool_name}，临时提问不会执行工具。请在主对话中提问。"

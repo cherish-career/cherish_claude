@@ -85,7 +85,8 @@ class MCPFlowTests(unittest.IsolatedAsyncioTestCase):
                 await submit("/mcp")
             self.assertIn(TOOL, output.get())
             record, = mcp_servers.RECORDS
-            # 第一次按会话放行，第二次复用授权。换会话后只保留连接。
+            # 仅同名同参可复用会话授权。换会话后只保留连接。
+            await submit("first")
             await submit("first")
             await submit("second")
             self.assertEqual(session.load_history(state.session_id), state.history)
@@ -96,7 +97,7 @@ class MCPFlowTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(main, "Repl", autospec=True) as repl,
-            patch.object(permissions, "prompt_approval", side_effect=["always", "deny"]) as approve,
+            patch.object(permissions, "prompt_approval", side_effect=["always", "once", "deny"]) as approve,
             main.agent.override(model=FunctionModel(stream_function=stream)),
         ):
             repl.return_value.run.side_effect = interact
@@ -106,13 +107,14 @@ class MCPFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record.status, "closed")
         self.assertFalse(record.server.is_running)
         self.assertEqual(approve.await_args_list, [
-            call(TOOL, {"path": "first"}), call(TOOL, {"path": "third"}),
+            call(TOOL, {"path": "first"}), call(TOOL, {"path": "second"}), call(TOOL, {"path": "third"}),
         ])
-        self.assertEqual([part.tool_call_id for part in replies], ["first", "second", "third"])
+        self.assertEqual([part.tool_call_id for part in replies], ["first", "first", "second", "third"])
         self.assertEqual(replies[0].content, "reply:read_file:first")
-        self.assertEqual(replies[1].content, "reply:read_file:second")
-        self.assertTrue(replies[2].metadata["denied"])
+        self.assertEqual(replies[1].content, "reply:read_file:first")
+        self.assertEqual(replies[2].content, "reply:read_file:second")
+        self.assertTrue(replies[3].metadata["denied"])
         self.assertEqual(
             Path("calls.txt").read_text(encoding="utf-8").splitlines(),
-            ["startup", "read_file:first", "read_file:second"],
+            ["startup", "read_file:first", "read_file:first", "read_file:second"],
         )

@@ -72,7 +72,8 @@ class PlanFlowTests(unittest.IsolatedAsyncioTestCase):
 
         with main.agent.override(model=FunctionModel(stream_function=stream)):
             result = await main.run_agent_loop(prompt, self.state)
-        self.assertEqual(len(self.requests), len(steps) + 1)
+        # 按 Esc 后由本地生成结束消息，无需再请求一次模型。
+        self.assertEqual(len(self.requests), len(steps) + (not plan_mode.paused(self.plan)))
         return result
 
     async def test_review_edit_resubmit_then_implement_in_default_mode(self):
@@ -132,7 +133,7 @@ class PlanFlowTests(unittest.IsolatedAsyncioTestCase):
         messages = await self.run_script(
             "先规划", submit,
             [("write_file", {"path": str(self.plan), "content": "方案"})],
-            submit, submit,
+            [("exit_plan_mode", {}), ("exit_plan_mode", {})],
         )
         self.assertIn("还是空的", returns(messages)[0].content)
         self.assertIn("取消", returns(messages)[-1].content)
@@ -157,6 +158,99 @@ class PlanFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("审批期间", returns(messages)[-1].content)
         self.assertEqual(permissions.state.mode, permissions.PLAN)
+
+    async def test_rejected_version_is_not_submitted_twice_and_diff_is_available(self):
+        permissions.set_mode(permissions.PLAN)
+        previews = []
+
+        async def decide(body, plan_file):
+            previews.append(plan_mode.review_diff(plan_file, body))
+            return ("keep", "补充验证") if len(previews) == 1 else ("approve", "")
+
+        self.review.side_effect = decide
+        submit = [("exit_plan_mode", {})]
+        messages = await self.run_script(
+            "计划",
+            [("write_file", {"path": str(self.plan), "content": "方案"})],
+            submit, submit,
+            [("edit_file", {"path": str(self.plan), "old_string": "方案", "new_string": "方案\n验证"})],
+            submit,
+        )
+        self.assertIn("没有重复弹窗", returns(messages)[2].content)
+        self.assertEqual(len(previews), 2)
+        self.assertEqual(previews[0], "")
+        self.assertIn("+验证", previews[1])
+        review = plan_mode.Review.load(self.plan)
+        self.assertEqual((review.status, review.version), ("approved", 2))
+
+    async def test_cancel_blocks_same_batch_write_and_idle_notifications(self):
+        permissions.set_mode(permissions.PLAN)
+        self.review.return_value = ("deny", "")
+        await self.run_script(
+            "先写计划",
+            [("write_file", {"path": str(self.plan), "content": "原方案"})],
+            [("exit_plan_mode", {}), ("write_file", {"path": str(self.plan), "content": "另一个方案"})],
+        )
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.plan.read_text(encoding="utf-8"), "原方案")
+        self.assertTrue(plan_mode.paused(self.plan))
+        self.assertFalse(await main.run_agent_loop("后台任务", self.state, is_system=True))
+        self.review.assert_awaited_once()
+        await self.run_script("我回来了")
+        self.assertFalse(plan_mode.paused(self.plan))
+
+    async def test_approved_version_survives_failure_before_the_next_reply(self):
+        permissions.set_mode(permissions.ACCEPT_EDITS)
+        permissions.set_mode(permissions.PLAN)
+        await self.run_script("拟方案", [("write_file", {"path": str(self.plan), "content": "草案"})])
+        self.review.return_value = ("approve", "")
+        count = 0
+
+        async def stream(messages, info):
+            nonlocal count
+            count += 1
+            if count == 1:
+                yield {0: DeltaToolCall("exit_plan_mode", "{}", tool_call_id="approval")}
+            else:
+                raise ModelHTTPError(400, "offline")
+
+        with main.agent.override(model=FunctionModel(stream_function=stream)):
+            with self.assertRaises(ModelHTTPError):
+                await main.run_agent_loop("提交", self.state)
+        self.assertEqual(plan_mode.Review.load(self.plan).status, "approved")
+        self.assertEqual(permissions.state.mode, permissions.ACCEPT_EDITS)
+        result = await self.run_script("继续")
+        self.assertIn("已批准第 1 版计划", reminders(result)[-1])
+        self.plan.write_text("审批之后被修改", encoding="utf-8")
+        await self.run_script("检查")
+        self.assertEqual(permissions.state.mode, permissions.PLAN)
+        self.assertEqual(plan_mode.Review.load(self.plan).status, "draft")
+
+    async def test_rewind_to_before_approval_restores_plan_restrictions(self):
+        permissions.set_mode(permissions.ACCEPT_EDITS)
+        permissions.set_mode(permissions.PLAN)
+        await self.run_script("拟方案", [("write_file", {"path": str(self.plan), "content": "草案"})])
+        self.review.return_value = ("approve", "")
+        await self.run_script("提交", [("exit_plan_mode", {})])
+        self.assertEqual(permissions.state.mode, permissions.ACCEPT_EDITS)
+        with (
+            patch("ui.commands.pick_checkpoint", return_value=self.state.file_history.checkpoints[-1]),
+            patch("ui.commands.pick_channel", return_value="both"),
+        ):
+            await main.handle_command("/rewind", self.state)
+        self.assertEqual(plan_mode.Review.load(self.plan).status, "draft")
+        self.assertEqual(permissions.state.mode, permissions.PLAN)
+        self.assertEqual(permissions.compute_decision("edit_file", {"path": "config.py"}, self.plan), "deny")
+
+    async def test_planning_suppresses_task_creation_reminders(self):
+        permissions.set_mode(permissions.PLAN)
+        steps = []
+        for number in range(6):
+            path = Path(f"example{number}.py")
+            path.write_text(f"NUMBER = {number}", encoding="utf-8")
+            steps.append([("read_file", {"path": str(path)})])
+        messages = await self.run_script("探索", *steps)
+        self.assertNotIn("task 工具最近没有被使用", str(messages))
 
     async def test_external_commands_recheck_plan_while_auto_review_waits(self):
         permissions.set_mode(permissions.AUTO)

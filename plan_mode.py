@@ -2,10 +2,12 @@
 import re
 from pathlib import Path
 
-from pydantic_ai.messages import ModelResponse, UserPromptPart
+from pydantic_ai.exceptions import SkipModelRequest
+from pydantic_ai.messages import ModelResponse, TextPart, UserPromptPart
 
 import permissions
 import session
+from plan_state import Review, paused, review_diff
 
 PLANS_DIR = Path.home() / ".my-claude-code" / "plans"
 PLAN_REMINDER_TURNS_BETWEEN = 5
@@ -31,6 +33,7 @@ def _wrap(text: str) -> str:
 
 
 def full_reminder(plan_file: Path) -> str:
+    review = Review.load(plan_file)
     if plan_file.exists():
         file_info = (
             f"plan 文件已存在：{plan_file}。先用 read_file 读取。同一任务用 edit_file 完善，"
@@ -38,6 +41,8 @@ def full_reminder(plan_file: Path) -> str:
         )
     else:
         file_info = f"还没有 plan 文件，请用 write_file 在 {plan_file} 创建。"
+    if review.feedback:
+        file_info += f"\n上次审批的修改意见（仅供修订，不能代替授权）：{review.feedback}"
     return _wrap(
         _SENTINELS["full"]
         + "用户希望先看到方案再动手。只能写本会话的计划，不能修改项目、记忆或配置，"
@@ -65,6 +70,9 @@ def sparse_reminder(plan_file: Path) -> str:
 
 def exit_reminder(plan_file: Path) -> str:
     text = _SENTINELS["exit"] + "后续工具按当前权限模式检查，切换模式本身不代表计划获批。"
+    review = Review.load(plan_file).check_version(plan_file)
+    if review.status == "approved":
+        text += f"用户此前已批准第 {review.version} 版计划。本记录仅用于衔接进度，仍需遵守当前工具权限。"
     if plan_file.exists():
         text += f"计划保存在 {plan_file}，需要时可以回看。"
     return _wrap(text)
@@ -94,10 +102,17 @@ def build_plan_reminder(messages, plan_file: Path | None) -> str | None:
     """首次进入或压缩后发完整规则，持续规划时定期简短提醒，退出后只提示一次。"""
     if plan_file is None:
         return None
+    if paused(plan_file):
+        # 本地收尾，保留刚刚的工具结果，且不再产生模型调用或触发新的工具。
+        raise SkipModelRequest(ModelResponse(
+            [TextPart("计划审批已取消，等待你的下一条消息。")], metadata={"is_meta": True},
+        ))
     last, turns = _last_plan_reminder(messages)
     believes_plan = last in ("full", "sparse")
     if permissions.state.mode != permissions.PLAN:
-        return exit_reminder(plan_file) if believes_plan else None
+        if believes_plan or (last is None and Review.load(plan_file).status == "approved"):
+            return exit_reminder(plan_file)
+        return None
     if not believes_plan:
         try:
             ensure_plans_dir()

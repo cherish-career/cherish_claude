@@ -1,9 +1,12 @@
 """Auto 模式下独立审查一次工具调用。复用当前模型的客户端，不经过 Agent 循环。"""
 import json
+import os
 
 from pydantic_ai.models.openai import OpenAIChatModel
 
 import images
+from privacy import redact, sanitize
+from settings import env_int
 
 
 SYSTEM_PROMPT = """你是一个编程助手的安全审查员，判断最后一行的工具调用能否自动放行。
@@ -40,9 +43,7 @@ def build_transcript(messages, tool_name: str, args: dict, *, tool_call_id=None)
                 # SDK 合并请求时可能丢掉 metadata，空闲时后台通知还会独占第一个 part。
                 # 审查只需用户原话和图片摘要，不把二进制内容展开成文字。
                 content = str(images.describe(part.content))
-                if content.startswith(("<task-notification>", "<monitor-event>")):
-                    continue
-                if index and content.startswith("<system-reminder>"):
+                if content.lstrip().startswith(("<task-notification>", "<monitor-event>", "<system-reminder>")):
                     continue
                 records.append({"user": content})
             elif part.part_kind == "tool-call":
@@ -60,7 +61,7 @@ def build_transcript(messages, tool_name: str, args: dict, *, tool_call_id=None)
 
     # 当前命令不截断，避免漏掉末尾的操作。逐条编码让参数中的换行和引号留在字符串内。
     records.append({tool_name: args})
-    return "\n".join(json.dumps(record, ensure_ascii=False) for record in records)
+    return "\n".join(json.dumps(sanitize(record), ensure_ascii=False) for record in records)
 
 
 async def classify(
@@ -69,9 +70,12 @@ async def classify(
     """独立发出一次审查请求。超时、接口异常或无效裁决都交回人工审批。"""
     try:
         transcript = build_transcript(messages, tool_name, args, tool_call_id=tool_call_id)
-        client = model.client.with_options(timeout=15, max_retries=0)
+        if sanitize(args) != args:
+            raise ValueError("敏感参数不得交给审查模型")
+        review_model = os.environ.get("CODING_AGENT_REVIEW_MODEL", "").strip() or model.model_name
+        client = model.client.with_options(timeout=env_int("REVIEW_TIMEOUT", 15), max_retries=0)
         response = await client.chat.completions.create(
-            model=model.model_name,
+            model=review_model,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": transcript},
@@ -87,7 +91,7 @@ async def classify(
         # 只接收真正的 JSON 布尔值，不能把 null、0 或空字符串强转成 False 放行。
         if not isinstance(block, bool) or not isinstance(reason, str) or not reason.strip():
             raise ValueError("无效的审查结果")
-        return {"should_block": block, "reason": reason.strip()}
+        return {"should_block": block, "reason": redact(reason.strip())}
     except Exception as exc:
         # 不打印可能带有请求正文和密钥的错误详情。
         return {

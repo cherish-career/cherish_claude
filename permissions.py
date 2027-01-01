@@ -1,8 +1,16 @@
 """
 权限管控：工具执行前，根据当前权限模式决定放行、询问还是拒绝。
 """
+import asyncio
+import difflib
+import json
+import os
 import stat
+from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 
 from prompt_toolkit import PromptSession
@@ -18,7 +26,10 @@ from rich.panel import Panel
 from rich.text import Text
 
 from memory import store
+from privacy import redact
+from settings import env_bool
 from ui.render import console
+from workspace_access import command_access, path_access, path_allowed
 
 
 # 五种权限模式
@@ -30,7 +41,7 @@ ACCEPT_EDITS = "acceptEdits"
 PLAN = "plan"
 # auto：自动允许文件编辑，把仍需审批的调用交给独立的模型请求审查。
 AUTO = "auto"
-# bypass：一切放行，不再询问
+# bypass：跳过常规审批，仍检查敏感路径与工作目录边界。
 BYPASS = "bypass"
 
 # 权限模式按 Shift+Tab 循环切换的顺序
@@ -39,6 +50,7 @@ MODES = [DEFAULT, ACCEPT_EDITS, PLAN, AUTO, BYPASS]
 # 提问直接交给用户回答，避免先弹出“是否允许提问”的审批。回答不改变写入或命令权限。
 # enter_plan_mode 只收紧权限，exit_plan_mode 自带计划审批，不套用普通工具审批。
 READONLY_TOOLS = {
+    "glob", "grep", "read_command_output",
     "read_file", "load_skill", "ask_user_question", "enter_plan_mode", "exit_plan_mode",
 }
 # 任务工具只管理本会话的进度记录。执行任务需要的文件、命令工具仍单独判断。
@@ -46,7 +58,7 @@ TASK_TOOLS = {"task_create", "task_list", "task_get", "task_update"}
 # 子 Agent 的每次操作独立检查。job_kill 只接受本会话的任务 ID。
 EXEMPT_TOOLS = READONLY_TOOLS | TASK_TOOLS | {"job_kill", "run_agent"}
 # 编辑文件类工具，acceptEdits 模式下自动放行
-EDIT_TOOLS = {"write_file", "edit_file"}
+EDIT_TOOLS = {"write_file", "edit_file", "commit_edits"}
 
 # 工具自检注册表：通用权限规则只认工具名，但危不危险往往取决于参数，只有工具自己最懂参数的语义
 TOOL_SELF_CHECKS = {}
@@ -61,20 +73,83 @@ def register_self_check(tool_name: str, check) -> None:
 
 @dataclass
 class PermissionState:
-    """
-    进程级权限状态：当前模式，加上本会话的放行白名单。
-    权限模式是进程级的：跨 /new、/resume 保持，不写进 jsonl，重启程序才回到 default。
-    白名单是会话级的：用 /new、/resume 切换会话时会清空。
-    """
-    # 当前权限模式
+    """每个 CLI 一份。会话切换清除授权，只有父任务和它的 UI 共享可变状态。"""
     mode: str = DEFAULT
-    # 本会话内点过「不再询问」的工具名，后续直接放行
+    # 列表供 UI 显示。实际审批按路径或完整参数的摘要匹配，不保存可能敏感的参数。
     session_allowed: set[str] = field(default_factory=set)
-    # 计划获批后恢复进入时的模式，重复进入时保留原值。
     pre_plan_mode: str = DEFAULT
+    scopes: dict[str, set[bytes]] = field(default_factory=dict, repr=False)
+    generation: int = 0
+    pending_approvals: deque = field(default_factory=deque, repr=False)
 
 
-state = PermissionState()
+_current: ContextVar[PermissionState | None] = ContextVar("cli_permissions", default=None)
+_ceiling: ContextVar[PermissionState | None] = ContextVar("delegated_permissions", default=None)
+
+
+def start_session() -> PermissionState:
+    """在创建 UI 和后台协程之前绑定。另一个 CLI 实例可独立设置模式和授权。"""
+    instance = PermissionState()
+    _current.set(instance)
+    _ceiling.set(None)
+    return instance
+
+
+class _CurrentState:
+    """兼容旧的 state.mode 写法，将属性委托到当前上下文。"""
+
+    def __getattr__(self, name):
+        return getattr(_current.get() or start_session(), name)
+
+    def __setattr__(self, name, value):
+        setattr(_current.get() or start_session(), name, value)
+
+
+state = _CurrentState()
+
+
+def child_policy() -> PermissionState:
+    """派发时固定权限上限。子任务本身不继承或授予主会话白名单。"""
+    return PermissionState(mode=state.mode, generation=state.generation)
+
+
+@contextmanager
+def use_child_policy(policy: PermissionState):
+    token = _ceiling.set(policy)
+    try:
+        yield
+    finally:
+        _ceiling.reset(token)
+
+
+def _scope(tool: str, args: dict) -> bytes:
+    if tool in {"write_file", "edit_file"} and args.get("path"):
+        value = os.path.normcase(str(Path(args["path"]).resolve()))
+    else:
+        value = json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
+    return sha256(value.encode("utf-8")).digest()
+
+
+def grant(tool: str, args: dict) -> None:
+    """只有用户明确选择会话内放行时调用。"""
+    policy = _ceiling.get() or state
+    check = TOOL_SELF_CHECKS.get(tool)
+    if (state.mode == PLAN or policy.mode == PLAN or requires_manual(tool, args)
+            or (check and check(args) == "ask")):
+        return
+    policy.scopes.setdefault(tool, set()).add(_scope(tool, args))
+    policy.session_allowed.add(tool)
+
+
+def revoke(tool: str = "") -> None:
+    """撤销后，已派出的子任务也不能继续复用旧授权。"""
+    if tool:
+        state.scopes.pop(tool, None)
+        state.session_allowed.discard(tool)
+    else:
+        state.scopes.clear()
+        state.session_allowed.clear()
+    state.generation += 1
 
 
 def is_plan_file(path: str | Path, target: Path) -> bool:
@@ -98,37 +173,93 @@ def is_plan_file(path: str | Path, target: Path) -> bool:
         return False
 
 
-def compute_decision(tool_name: str, args: dict, plan_file: Path | None = None) -> str:
-    """返回 allow（执行）、ask（需审批）或 deny（直接拒绝）。"""
-    # 用户主动切到 bypass 模式后，跳过自检和审批。
-    if state.mode == BYPASS:
-        return "allow"
-    # 工具自检：直接采用放行或审批结论，优先于会话白名单
+def _access(tool: str, args: dict, plan_file: Path | None) -> str:
+    """目录边界和敏感路径检查优先于模式、会话授权和自动审查。"""
+    if tool in {"run_command", "monitor"}:
+        return command_access(args.get("command", ""))
+    if tool == "commit_edits":
+        for change in args.get("files", []):
+            path = change.get("path") if isinstance(change, dict) else change.path
+            if not path_allowed(path):
+                return "deny"
+    if tool in {"read_file", "edit_file", "write_file", "glob", "grep"} and "path" in args:
+        path = args["path"]
+        if (plan_file is not None and is_plan_file(path, plan_file)) or store.is_memory_path(path):
+            return "allow"
+        result = path_access(path)
+        if result != "allow" and tool in {"glob", "grep"}:
+            return "deny"
+        return result
+    return "allow"
+
+
+def requires_manual(tool_name: str, args: dict, plan_file: Path | None = None) -> bool:
+    """外部路径只能逐次人工审批。派出时未启用 auto 的子任务不能自动升级。"""
+    child = _ceiling.get()
+    return (_access(tool_name, args, plan_file) != "allow"
+            or (child is not None and child.mode not in {AUTO, BYPASS} and state.mode == AUTO))
+
+
+def denial_message(tool_name: str, args: dict, plan_file: Path | None = None) -> str:
+    if _access(tool_name, args, plan_file) == "deny":
+        return f"路径受保护或不在允许的搜索、事务范围内。拒绝 {tool_name}，未执行。"
+    return (
+        f"当前处于 plan 模式，仅可写入本会话的计划文件（{plan_file}）。"
+        f"这次 {tool_name} 调用没有执行。请继续只读调查并完善计划。"
+    )
+
+
+def _decide(mode, policy, tool_name, args, plan_file, access):
+    if mode == PLAN and tool_name in EDIT_TOOLS:
+        if tool_name != "commit_edits" and plan_file is not None and is_plan_file(args.get("path", ""), plan_file):
+            return "allow"
+        return "deny"
+    if mode == BYPASS:
+        return access
     check = TOOL_SELF_CHECKS.get(tool_name)
     verdict = check(args) if check else None
-    # 规划期间先于白名单、记忆目录等常规豁免判定。子 Agent 没有 plan_file。
-    if state.mode == PLAN:
-        if tool_name in EDIT_TOOLS:
-            if plan_file is not None and is_plan_file(args.get("path", ""), plan_file):
-                return "allow"
-            return "deny"
+    if mode == PLAN and env_bool("PLAN_STRICT"):
+        if tool_name in READONLY_TOOLS | {"task_list", "task_get", "run_agent"}:
+            return access
+        if tool_name == "run_command" and verdict == "allow" and not args.get("run_in_background"):
+            return access
+        return "deny"
+    if access != "allow":
+        return access
+    if mode == PLAN:
         return "allow" if tool_name in EXEMPT_TOOLS or verdict == "allow" else "ask"
     if verdict is not None:
         return verdict
-    # 本会话点过「不再询问」的工具：放行
-    if tool_name in state.session_allowed:
-        return "allow"
-    # 读取、提问和任务管理工具都无需审批。
+    if tool_name in policy.session_allowed:
+        keys = policy.scopes.get(tool_name)
+        # 兼容由宿主明确预置的工具名。交互菜单只会写入带范围的授权。
+        if keys is None or _scope(tool_name, args) in keys:
+            return "allow"
     if tool_name in EXEMPT_TOOLS:
         return "allow"
-    # 项目记忆使用普通文件工具，仍需通过读后再写和版本检查。
     if tool_name in EDIT_TOOLS and store.is_memory_path(args.get("path", "")):
         return "allow"
-    # acceptEdits 和 auto 都直接放行文件编辑，不额外发起模型请求。
-    if state.mode in (ACCEPT_EDITS, AUTO) and tool_name in EDIT_TOOLS:
+    if mode in (ACCEPT_EDITS, AUTO) and tool_name in EDIT_TOOLS:
         return "allow"
-    # ask 由工具执行钩子决定是人工确认，还是先走自动审查。
     return "ask"
+
+
+def compute_decision(tool_name: str, args: dict, plan_file: Path | None = None) -> str:
+    """取当前模式和派发时模式中更严的一项。执行前可多次检查。"""
+    access = _access(tool_name, args, plan_file)
+    if access == "deny":
+        return "deny"
+    child = _ceiling.get()
+    if child is None:
+        return _decide(state.mode, state, tool_name, args, plan_file, access)
+    if child.generation != state.generation:
+        child.scopes.clear()
+        child.session_allowed.clear()
+        child.generation = state.generation
+    decisions = {
+        _decide(mode, child, tool_name, args, None, access) for mode in {state.mode, child.mode}
+    }
+    return "deny" if "deny" in decisions else "ask" if "ask" in decisions else "allow"
 
 
 def set_mode(mode: str) -> None:
@@ -146,7 +277,7 @@ def cycle_mode() -> str:
 
 
 # 可能装着整份文件内容的参数，预览里只留开头；命令、路径等参数完整展示
-BULKY_ARGS = {"content", "old_string", "new_string"}
+BULKY_ARGS = {"content", "old_string", "new_string", "files"}
 
 
 def _format_call(tool_name: str, args: dict) -> str:
@@ -155,13 +286,59 @@ def _format_call(tool_name: str, args: dict) -> str:
     """
     def show(key, value):
         # 不折叠命令、路径里的空格和换行，控制字符用可见的转义形式显示。
-        text = str(value)
+        text = redact(str(value))
         if key in BULKY_ARGS and len(text) > 60:
             return repr(text[:60]) + f"…（共 {len(text)} 字符）"
         return repr(text)
 
     inner = ", ".join(f"{key}={show(key, value)}" for key, value in args.items())
     return f"{tool_name}({inner})"
+
+
+def _change_diff(change: dict) -> str:
+    """只在信任目录内读取预览。大文件退化为改动片段，避免审批界面长时间卡住。"""
+    if not change.get("path") or not ({"content", "old_string"} & change.keys()):
+        return ""
+    path = Path(change["path"])
+    if not path_allowed(path):
+        return f"{path!s} 位于项目外，未读取预览。"
+    try:
+        if path.exists():
+            with path.open("rb") as stream:
+                data = stream.read(256 * 1024 + 1)
+            if len(data) > 256 * 1024:
+                return f"{path!s} 超过 256 KiB，仅展示调用参数。"
+            before = data.decode("utf-8-sig").replace("\r\n", "\n")
+        else:
+            before = ""
+    except (OSError, UnicodeError):
+        return f"无法预览 {path!s}。"
+    if "old_string" in change:
+        old = change["old_string"].replace("\r\n", "\n")
+        if not old or old not in before:
+            return f"{path!s} 没有原文片段，将在实际写入前重新校验。"
+        after = before.replace(old, change["new_string"], -1 if change.get("replace_all") else 1)
+    else:
+        after = change["content"]
+    if max(len(before), len(after)) > 256 * 1024:
+        return f"{path!s} 内容过长，未展开预览。"
+    diff = difflib.unified_diff(
+        before.splitlines(), after.splitlines(), fromfile=str(path), tofile=str(path), lineterm="",
+    )
+    lines = []
+    for i, line in enumerate(diff):
+        if i >= 150:
+            lines.append("… 预览已截断")
+            break
+        lines.append(line)
+    if not lines:
+        lines.append(f"{path!s} 内容相同或仅修改行尾。")
+    return redact("\n".join(lines))[:12_000]
+
+
+def preview_diff(tool_name: str, args: dict) -> str:
+    changes = args.get("files", []) if tool_name == "commit_edits" else [args]
+    return "\n".join(_change_diff(item) for item in changes[:12])
 
 
 _STYLE = Style.from_dict({
@@ -260,12 +437,17 @@ async def prompt_approval(tool_name: str, args: dict, requester: str = "") -> st
     """
     工具执行前弹出审批 picker，返回 "once" / "always" / "deny"。
     """
-    note = "（高风险和复合命令仍需审查）" if tool_name in {"run_command", "monitor"} else ""
     options = [("once", "仅允许本次")]
-    if state.mode != PLAN:
-        options.append(("always", f"允许，并在本会话放行 {tool_name}{note}"))
+    check = TOOL_SELF_CHECKS.get(tool_name)
+    if state.mode != PLAN and not requires_manual(tool_name, args) and not (check and check(args) == "ask"):
+        scope = "相同路径" if tool_name in {"write_file", "edit_file"} else "完全相同的参数"
+        options.append(("always", f"在本会话中允许 {tool_name} 使用{scope}"))
     options.append(("deny", "拒绝"))
     async with in_terminal():
+        if tool_name in EDIT_TOOLS:
+            diff = await asyncio.to_thread(preview_diff, tool_name, args)
+            if diff:
+                console.print(Panel(Text(diff), title="文件修改预览"))
         question = f"{requester}是否允许执行 {_format_call(tool_name, args)}？"
         choice = await _ApprovalPicker(question, options).run()
     return choice
@@ -273,12 +455,17 @@ async def prompt_approval(tool_name: str, args: dict, requester: str = "") -> st
 
 async def prompt_plan_approval(plan: str, plan_file: Path) -> tuple[str, str]:
     """展示待审批的计划，返回 approve、keep 或 deny 及可选的修改意见。"""
+    import plan_mode
+
     options = [
         ("approve", f"批准，回到 {state.pre_plan_mode} 模式开始实现"),
         ("keep", "不批准，继续完善计划"),
     ]
     async with in_terminal():
         console.print(Panel(Markdown(plan), title=Text(str(plan_file)), border_style="magenta"))
+        diff = plan_mode.review_diff(plan_file, plan)
+        if diff:
+            console.print(Panel(Text(redact(diff)), title="相较上次退回的计划"))
         choice = await _ApprovalPicker("是否批准这份计划，开始动手？", options).run()
         if choice != "keep":
             return choice, ""

@@ -76,7 +76,7 @@ def deduplicate(history):
             key = sha256(value.data).digest()
             if key in seen:
                 return "[重复图片，见后续同一张图片]"
-            seen.add(key)
+            in_request.add(key)
         if isinstance(value, (list, tuple)):
             return list(reversed([unique(item) for item in reversed(value)]))
         return value
@@ -86,6 +86,7 @@ def deduplicate(history):
         if msg.kind != "request":
             result.append(msg)
             continue
+        in_request = set()
         parts = []
         for part in reversed(msg.parts):
             if part.part_kind in ("user-prompt", "tool-return"):
@@ -93,6 +94,7 @@ def deduplicate(history):
                 if content is not part.content:
                     part = replace(part, content=content)
             parts.append(part)
+        seen.update(in_request)
         result.append(replace(msg, parts=parts[::-1]))
     return result[::-1]
 

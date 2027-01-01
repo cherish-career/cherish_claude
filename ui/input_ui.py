@@ -279,7 +279,10 @@ class Repl:
         @kb.add("s-tab")
         def _(event):
             # 循环切换权限模式
+            was_plan = permissions.state.mode == permissions.PLAN
             permissions.cycle_mode()
+            if was_plan and self.state is not None:
+                self.state.leave_plan_manually()
 
         # 只有存在前台命令时才接管 Ctrl+B，平时保留它向左移动光标的行为。
         @kb.add("c-b", filter=Condition(lambda: bool(self._running_jobs(background=False))))
@@ -488,11 +491,19 @@ class Repl:
         async def review(req):
             if req.future.done() or req.job.status != "running":
                 return
-            choice = await permissions.prompt_approval(
+            menu = asyncio.create_task(permissions.prompt_approval(
                 req.tool_name, req.args, requester=f"子 Agent {req.job.description!r}（{req.job.id}）请求操作。"
-            )
-            if not req.future.done():
-                req.future.set_result(choice)
+            ))
+            try:
+                # 子 Agent 超时或被终止时，等待审批的 future 会被取消。
+                # 即使没人再按键，也要关闭旧菜单，把输入框还给用户。
+                await asyncio.wait((menu, req.future), return_when=asyncio.FIRST_COMPLETED)
+                if not req.future.done() and req.job.status == "running":
+                    req.future.set_result(menu.result())
+            finally:
+                if not menu.done():
+                    menu.cancel()
+                await asyncio.gather(menu, return_exceptions=True)
 
         def deny_if_interrupted(_):
             # 菜单异常或协程尚未启动就被取消，不能让子 Agent 永远等待。
@@ -524,7 +535,8 @@ class Repl:
         except asyncio.CancelledError:
             console.print("\n已中断本轮任务\n", style="bold yellow")
         except Exception as e:
-            console.print(f"\n✗ {type(e).__name__}: {e}\n", style="bold red", markup=False)
+            from agent.resilience import explain
+            console.print(f"\n✗ {explain(e)}\n", style="bold red", markup=False)
 
     def _finished(self, task):
         # 即便刚按下回车就取消，协程还没开始，也要恢复输入。

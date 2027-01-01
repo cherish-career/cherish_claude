@@ -7,6 +7,7 @@
 from asyncio import sleep, to_thread
 from dataclasses import dataclass, field
 from typing import Any
+from pathlib import Path
 
 from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import AgentRunError, ModelAPIError, ModelHTTPError, RetryModelRequest
@@ -17,6 +18,10 @@ import classifier
 import permissions
 import plan_mode
 import session
+from privacy import redact
+from settings import env_int
+from .resilience import explain, retry_delay
+from .context_budget import bound_request
 from ui.render import console, print_step
 from .deps import CacheSafeParams
 from .reminders import (
@@ -24,7 +29,7 @@ from .reminders import (
 )
 
 
-MAX_RETRIES = 3
+MAX_RETRIES = env_int("RETRIES", 3, 0)
 TASK_REMINDER_TURNS_SINCE_WRITE = 6
 TASK_REMINDER_TURNS_BETWEEN = 4
 _TASK_MANAGEMENT_TOOLS = {"task_create", "task_update"}
@@ -89,6 +94,8 @@ def _scan_task_turn_counters(messages) -> tuple[int, int]:
 
 
 def _build_task_reminder(ctx, messages) -> str | None:
+    if permissions.state.mode == permissions.PLAN:
+        return None
     since_write, since_reminder = _scan_task_turn_counters(messages)
     if since_write < TASK_REMINDER_TURNS_SINCE_WRITE or since_reminder < TASK_REMINDER_TURNS_BETWEEN:
         return None
@@ -115,6 +122,9 @@ async def _inject_reminders(ctx, request_context):
         request_context.messages = [*request_context.messages, *appended]
         ctx.messages.extend(appended)
     return request_context
+
+
+hooks.on.before_model_request(bound_request)
 
 
 @hooks.on.before_model_request
@@ -167,20 +177,11 @@ async def _record_response(ctx, *, request_context, response):
 @hooks.on.model_request_error
 async def _retry_on_error(ctx, *, request_context, error):
     """让框架重试当前请求。每次 attempt 从 1 起算，已开始的流不能重放。"""
-    if not isinstance(error, ModelAPIError) or error.in_stream:
-        raise error
-    if isinstance(error, ModelHTTPError):
-        if error.status_code < 500:
-            raise error
-        reason = f"HTTP {error.status_code}"
-    else:
-        reason = "模型服务连接失败"
-
     attempt = request_context.attempt
-    if attempt > MAX_RETRIES:
+    delay = retry_delay(error, attempt)
+    if delay is None:
         raise error
-    delay = 2 ** (attempt - 1)
-    console.print(f"⟳ {reason}，{delay} 秒后重试 ({attempt}/{MAX_RETRIES})", style="yellow")
+    console.print(f"⟳ {explain(error)}，{delay:.2g} 秒后重试 ({attempt}/{MAX_RETRIES})", style="yellow")
     await sleep(delay)
     raise RetryModelRequest() from error
 
@@ -188,17 +189,38 @@ async def _retry_on_error(ctx, *, request_context, error):
 @hooks.on.tool_execute
 async def _check_permission(ctx, *, call, tool_def, args, handler):
     """参数校验完成后检查权限，只有调用 handler 才会实际执行工具。"""
+    guard = getattr(ctx.deps, "guard", None)
+    if guard:
+        guard.entering(call.tool_name, args)
+    result = await _authorize(ctx, call=call, args=args, handler=handler)
+    if guard:
+        guard.completed(result)
+    return result
+
+
+async def _authorize(ctx, *, call, args, handler):
     name = call.tool_name
     plan_file = ctx.deps.plan_file
+    if getattr(ctx.deps, "plan_cancelled", False) or (plan_file and plan_mode.paused(plan_file)):
+        return ToolReturn("用户已取消本轮审批，请停止并等待用户的下一条消息。", metadata={"denied": True})
+    if name in permissions.EDIT_TOOLS and getattr(ctx.deps, "job_registry", None):
+        changes = args.get("files", []) if name == "commit_edits" else [args]
+        for job in ctx.deps.job_registry.running():
+            if not job.write_scope:
+                continue
+            if any(Path(item["path"]).resolve().is_relative_to(folder)
+                   for item in changes for folder in job.write_scope):
+                return ToolReturn(f"此路径正在由子任务 {job.id} 处理，暂不重复写入。", metadata={"denied": True})
     decision = permissions.compute_decision(name, args, plan_file)
     # 只有本地规则要求审批的调用，才会在 auto 模式下多发一次审查请求。
-    if decision == "ask" and permissions.state.mode == permissions.AUTO:
+    if (decision == "ask" and permissions.state.mode == permissions.AUTO
+            and not permissions.requires_manual(name, args, plan_file)):
         print_step("[blue]◆ auto_check[/]", f"正在审查 {name}…")
         verdict = await classifier.classify(
             ctx.messages, name, args, model=ctx.model, tool_call_id=call.tool_call_id
         )
         reason = verdict["reason"]
-        if permissions.state.mode != permissions.AUTO:
+        if permissions.state.mode != permissions.AUTO or permissions.requires_manual(name, args, plan_file):
             # 等待模型期间可按 Shift+Tab。旧的审查结论不能代替新模式的授权。
             decision = permissions.compute_decision(name, args, plan_file)
         elif verdict.get("error"):
@@ -219,15 +241,14 @@ async def _check_permission(ctx, *, call, tool_def, args, handler):
         return await handler(args)
     if decision == "deny":
         return ToolReturn(
-            f"当前处于 plan 模式，仅可写入本会话的计划文件（{plan_file}）。"
-            f"这次 {name} 调用没有执行。请继续只读调查并完善计划。",
+            permissions.denial_message(name, args, plan_file),
             metadata={"denied": True},
         )
     choice = await permissions.prompt_approval(name, args)
     if permissions.compute_decision(name, args, plan_file) == "deny":
         return ToolReturn(f"已切换到 plan 模式，未执行 {name}。", metadata={"denied": True})
     if choice == "always" and permissions.state.mode != permissions.PLAN:
-        permissions.state.session_allowed.add(name)
+        permissions.grant(name, args)
     if choice in ("once", "always"):
         return await handler(args)
 
@@ -243,9 +264,12 @@ async def _handle_tool_error(ctx, *, call, tool_def, args, error):
     """将意外工具错误反馈给模型，保留框架对重试次数等限制的处理。"""
     if isinstance(error, AgentRunError):
         raise error
+    guard = getattr(getattr(ctx, "deps", None), "guard", None)
+    if guard:
+        guard.failed += 1
     # MCP 客户端的异常正文可能带有连接凭据，不回显给终端或模型。
     message = f"工具 {call.tool_name} 执行出错：{type(error).__name__}"
     if not call.tool_name.startswith("mcp__"):
-        message += f": {error}"
+        message += f": {redact(str(error))}"
     console.print(f"✗ {message}", style="bold red", markup=False)
     return message
