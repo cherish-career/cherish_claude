@@ -2,64 +2,69 @@ import asyncio
 import platform
 import re
 import time
-from contextlib import redirect_stderr, redirect_stdout
-from html import escape as html_escape
+from functools import partial
+from pathlib import Path
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.buffer import Buffer
-from prompt_toolkit.completion import Completer, Completion
-from prompt_toolkit.data_structures import Point
+from prompt_toolkit.completion import Completer, Completion, ThreadedCompleter
+from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition
-from prompt_toolkit.formatted_text import HTML
+from prompt_toolkit.formatted_text import HTML, FormattedText
 from prompt_toolkit.history import InMemoryHistory
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout.containers import ConditionalContainer, Float, FloatContainer, HSplit, Window
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.layout.layout import Layout
 from prompt_toolkit.layout.menus import CompletionsMenu
-from prompt_toolkit.patch_stdout import StdoutProxy
+from prompt_toolkit.patch_stdout import patch_stdout
 from rich.markup import escape
 
 import images
 import permissions
-from mentions import list_candidate_files
+from mentions import format_mention_path, list_candidate_files
+from .render import console, print_step
 
-from .render import console, print_system_text
-
-# 常驻输入区：输入框始终挂在屏幕底部，Agent 输出打印在它上方，按 ESC / Ctrl+C 能立刻打断。
+# 常驻输入区：输入框整个会话期间挂在屏幕底部不消失，Agent 输出通过 patch_stdout 打印在它上方，请求期间按 ESC / Ctrl+C 能立刻打断。
 
 # working 指示器的转圈动画帧
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
-# 粘贴图片后插进输入框的占位符，退格时按整段删除
-_IMAGE_PLACEHOLDER = re.compile(r"\[Image #(\d+)\]")
-# 同一个占位符，但锚定在末尾，用来判断光标是不是正好停在它后面
-_IMAGE_PLACEHOLDER_AT_END = re.compile(r"\[Image #(\d+)\]$")
-
-# task 面板每行的渲染模板，键是 task.status，值里的 {s} 是 escape 后的 subject
-_TASK_ROW_TEMPLATES = {
-    "completed": "  <ansigreen>✔</ansigreen> <s><ansibrightblack>{s}</ansibrightblack></s>",
-    "in_progress": "  <ansiyellow>▶</ansiyellow> <b>{s}</b>",
-    "pending": "  <ansibrightblack>☐ {s}</ansibrightblack>",
+# 只处理光标前还没结束的 @路径。邮箱中间的 @ 和已经闭合的双引号都不会触发。
+_AT_TOKEN = re.compile(r'(?<!\S)@("[^"\r\n]*|[\w./~\\:-]*)\Z')
+_MENU_ROWS = 8
+_TASK_STYLES = {
+    "pending": ("☐", "fg:ansibrightblack"),
+    "in_progress": ("▶", "fg:ansiyellow bold"),
+    "completed": ("✔", "fg:ansigreen strike"),
 }
 
 
 class AtFileCompleter(Completer):
-    """
-    @ 引用补全：用户正在输入 @token 时，把匹配的文件列成下拉候选。
-    """
+    """按路径子串补全，连续输入时在当前目录复用一秒内的候选列表。"""
+
+    def __init__(self):
+        self._directory = None
+        self._expires = 0.0
+        self._files = []
+
     def get_completions(self, document, complete_event):
-        # 只看光标前的文本，匹配正在输入的那个 @token（@ 到光标之间的非空白串）
-        match = re.search(r"@(\S*)$", document.text_before_cursor)
-        if match is None:
+        match = _AT_TOKEN.search(document.text_before_cursor)
+        if not match:
             return
-        token = match.group(1).lower()
-        for path in list_candidate_files():
-            # 简单的子串模糊匹配：token 是路径的子串就算命中，不区分大小写
-            if token in path.lower():
-                # start_position 取负的 token 长度，选中后用完整路径替换掉已经敲进去的那部分
-                yield Completion(path, start_position=-len(match.group(1)))
+        directory = Path.cwd()
+        if directory != self._directory or time.monotonic() >= self._expires:
+            self._files = list_candidate_files()
+            self._directory = directory
+            self._expires = time.monotonic() + 1
+        token = match.group(1)
+        query = token.removeprefix('"').replace("\\", "/").removeprefix("./").casefold()
+        for path in self._files:
+            if query in path.replace("\\", "/").casefold():
+                # 只替换 @ 后已经输入的字符，保留 @ 和前面的提问。
+                yield Completion(format_mention_path(path), start_position=-len(token), display=path)
 
 
 class Repl:
@@ -69,91 +74,157 @@ class Repl:
         self.state = state
         # on_submit 由 main 注入，处理一行输入（命令或交给 Agent）
         self._on_submit = None
-        # on_system 也由 main 注入，处理系统触发的对话轮（如后台 job 完成通知）
         self._on_system = None
         # 当前处理输入的后台任务，ESC / Ctrl+C 据此打断；None 表示空闲
         self._task = None
-        # 正在回答的 /btw，和 _task 互不影响；同一时间只答一个
+        # /btw 在主任务旁边独立运行。换会话时，旧提问随原问答列表一起失效。
         self._side_task = None
-        self._stream_line = ""
+        self._side_exchanges = None
         # 是否正在请求模型，决定上方 working... 指示器的显隐
         self.working = False
         self._work_start = 0.0
         self._frame = 0
-        # 已粘贴、还没发出去的图片，攒在这里等下一次回车带走
-        self._pending_images = []
-        # 给输入缓冲区挂上 @ 文件补全器，complete_while_typing 让候选随敲随出，不用按 Tab
+        self._partial = ""
+        # 占位符对应正在读取的任务，或 /rewind 还原的图片。系统通知不消费这份草稿。
+        self._pending_images = {}
         self._buffer = Buffer(
             multiline=False,
             history=InMemoryHistory(),
-            completer=AtFileCompleter(),
-            complete_while_typing=True,
+            on_text_changed=self._discard_empty_draft,
+            completer=ThreadedCompleter(AtFileCompleter()),
+            complete_while_typing=Condition(
+                lambda: _AT_TOKEN.search(self._buffer.document.text_before_cursor) is not None
+            ),
         )
         self.app = self._build_app()
 
     def _prompt_prefix(self, line_number, wrap_count):
         return HTML("<ansicyan>❯ </ansicyan>")
 
-    def _task_lines(self):
-        # 每次 spinner tick (~100ms) 都会调到这里，store 已经把 list() 做成内存命中，所以贴着改贴着画也不肉痛
-        tasks = self.state.tasks_store.list()
-        if not tasks:
-            return HTML("")
-        rows = [_TASK_ROW_TEMPLATES[t.status].format(s=html_escape(t.subject)) for t in tasks]
-        return HTML("\n".join(rows))
+    def _running_jobs(self, *, background: bool):
+        registry = getattr(self.state, "job_registry", None)
+        return registry.running(background=background) if registry is not None else []
 
     def _working_line(self):
-        # 输入框上方那行：转圈帧 + 已耗时 + 打断提示，只在请求期间显示；有前台命令在跑时追加 ctrl+b 提示
+        # 输入框上方那行：转圈帧 + 已耗时 + 打断提示，只在请求期间显示
         frame = _SPINNER[self._frame % len(_SPINNER)]
         elapsed = int(time.monotonic() - self._work_start)
-        hint = ""
-        if self.state.job_registry.running(background=False):
-            hint = " · ctrl+b 转后台"
-        return HTML(f"<ansigreen>{frame}</ansigreen> <b>Working…</b><ansibrightblack>（已耗时 {elapsed}s · 按 esc 打断{hint}）</ansibrightblack>")
+        hint = " · Ctrl+B 转后台" if self._running_jobs(background=False) else ""
+        return HTML(
+            f"<ansigreen>{frame}</ansigreen> <b>Working…</b>"
+            f"<ansibrightblack>（已耗时 {elapsed}s · 按 esc 打断{hint}）</ansibrightblack>"
+        )
 
     def _mode_line(self):
-        # 输入框下方那行：当前权限模式 + 切换提示，有后台 job 在跑时按类型追加个数
+        # 输入框下方那行：当前权限模式 + 切换提示
         mode = permissions.state.mode
-        line = f"  <ansimagenta><b>▶▶ {mode}</b></ansimagenta><ansibrightblack>（Shift+Tab 切换）</ansibrightblack>"
-        running = self.state.job_registry.running(background=True)
+        allowed = permissions.state.session_allowed
+        if mode == permissions.BYPASS:
+            hint = "全部工具免审批"
+        elif mode == permissions.AUTO:
+            hint = "自动写入 · 待审批命令由模型审查"
+        elif mode == permissions.PLAN:
+            hint = "仅可写本会话计划 · 非只读命令逐次审批"
+        else:
+            if mode == permissions.ACCEPT_EDITS or permissions.EDIT_TOOLS <= allowed:
+                hint = "自动写入和编辑"
+            elif "edit_file" in allowed:
+                hint = "局部编辑已放行 · 整体写入需授权"
+            elif "write_file" in allowed:
+                hint = "整体写入已放行 · 局部编辑需授权"
+            else:
+                hint = "普通文件写入需授权 · 记忆免审批"
+            hint += " · 普通命令已放行" if "run_command" in allowed else " · 普通命令需授权"
+        color = "ansired" if mode == permissions.BYPASS else "ansimagenta"
+        running = self._running_jobs(background=True)
+        jobs = "<ansicyan> · /btw 回答中</ansicyan>" if self._side_task is not None else ""
         for kind in ("shell", "agent", "monitor"):
-            count = sum(1 for job in running if job.kind == kind)
+            count = sum(getattr(job, "kind", "shell") == kind for job in running)
             if count:
-                line += f"<ansibrightblack> · </ansibrightblack><ansicyan>{count} {kind}</ansicyan>"
-        return HTML(line)
+                jobs += f"<ansicyan> · {count} {kind}</ansicyan>"
+        paste_hint = "Alt+V" if platform.system() == "Windows" else "Ctrl+V"
+        return HTML(
+            f"  <{color}><b>▶▶ {mode}</b></{color}>{jobs}<{color}><b> · {hint}</b></{color}>"
+            f"<ansibrightblack>（Shift+Tab 切换 · {paste_hint} 贴图）</ansibrightblack>"
+        )
+
+    def show_partial(self, text: str):
+        """末尾尚未换行的正文随界面一起重绘，避免被 Working 行覆盖。"""
+        self._partial = text
+        self.app.invalidate()
 
     def _divider(self):
         # 一条横向分割线
         return Window(height=1, char="─", style="fg:ansibrightblack")
 
+    def _free_rows(self):
+        # 两条分隔线、输入框、权限栏各占一行，工作提示和流式输出出现时也要留出空间。
+        rows = self.app.output.get_size().rows
+        return max(0, rows - 4 - int(self.working) - int(bool(self._partial)))
+
+    def _menu_height(self):
+        # 常驻区平时只有几行。菜单打开时，给浮层留出空间，避免盖住权限提示。
+        state = self._buffer.complete_state
+        rows = min(_MENU_ROWS, len(state.completions), self._free_rows()) if state else 0
+        return Dimension(min=0, preferred=rows, max=rows)
+
+    def _task_lines(self):
+        """每帧读取当前会话的任务缓存。切换会话后直接显示新列表。"""
+        store = getattr(self.state, "tasks_store", None)
+        tasks = store.list() if store else []
+        if not tasks:
+            return FormattedText()
+
+        available = self._free_rows()
+        limit = min(8, (available + 1) // 2, available - self._menu_height().preferred)
+        if limit <= 0:
+            return FormattedText()
+        # 任务过多时优先保留进行中和待办项，完整列表仍可用 task_list 查看。
+        hidden = 0
+        if len(tasks) > limit:
+            priority = {"in_progress": 0, "pending": 1, "completed": 2}
+            count = max(1, limit - 1)
+            hidden = len(tasks) - count
+            tasks = sorted(tasks, key=lambda t: priority[t.status])[:count]
+
+        lines = FormattedText()
+        for task in tasks:
+            mark, style = _TASK_STYLES[task.status]
+            title = task.active_form if task.status == "in_progress" and task.active_form else task.subject
+            # 直接传纯文本片段，保留 <、& 等字面字符，换行和终端控制字符不能挤占其他行。
+            title = "".join(c if c.isprintable() else " " for c in title)
+            if lines:
+                lines.append(("", "\n"))
+            lines.append((style, f"  {mark} #{task.id} {title}"))
+        if hidden:
+            prefix = "\n  " if limit > 1 else " · "
+            lines.append(("fg:ansibrightblack", f"{prefix}另有 {hidden} 项任务"))
+        return lines
+
     def _build_app(self):
-        # 从上到下：流式正文末行、working 指示器、task 面板、输入区
+        # 一帧只取一次任务列表，避免计算窗口高度、判断显隐时反复排序。
+        panel = FormattedTextControl()
+
+        def refresh_tasks(app):
+            panel.text = self._task_lines()
+
+        # 从上到下：未完成的正文行、working 指示器、任务面板、输入框、模式行
         body = HSplit(
             [
-                # 未换行的正文随输入区一起重绘。长行折叠时跟随末尾，不抢输入焦点。
                 ConditionalContainer(
                     Window(
-                        FormattedTextControl(
-                            lambda: self._stream_line,
-                            get_cursor_position=lambda: Point(x=len(self._stream_line), y=0),
-                        ),
-                        wrap_lines=True,
-                        dont_extend_height=True,
+                        FormattedTextControl(lambda: self._partial),
+                        wrap_lines=True, dont_extend_height=True,
                     ),
-                    filter=Condition(lambda: bool(self._stream_line)),
+                    filter=Condition(lambda: bool(self._partial)),
                 ),
                 ConditionalContainer(
                     Window(FormattedTextControl(self._working_line), height=1),
                     filter=Condition(lambda: self.working),
                 ),
-                # task 面板按内容自适应高度，列表空时 ConditionalContainer 直接塌成 0 行不占地方，不需要手动开关
                 ConditionalContainer(
-                    Window(
-                        FormattedTextControl(self._task_lines),
-                        height=Dimension(min=0),
-                        dont_extend_height=True,
-                    ),
-                    filter=Condition(lambda: len(self.state.tasks_store.list()) > 0),
+                    Window(panel, height=Dimension(min=0), dont_extend_height=True),
+                    filter=Condition(lambda: bool(panel.text)),
                 ),
                 self._divider(),
                 # 输入行只占内容高度，多行自动换行撑开
@@ -164,24 +235,15 @@ class Repl:
                     wrap_lines=True,
                     dont_extend_height=True,
                 ),
+                Window(height=self._menu_height),
                 self._divider(),
                 Window(FormattedTextControl(self._mode_line), height=1),
             ]
         )
-        # 用 FloatContainer 托起输入区，再叠一层补全菜单浮层，菜单跟着光标位置浮现
-        layout = Layout(
-            FloatContainer(
-                content=body,
-                floats=[
-                    Float(
-                        xcursor=True,
-                        ycursor=True,
-                        content=CompletionsMenu(max_height=8, scroll_offset=1),
-                    ),
-                ],
-            )
-        )
-        return Application(layout=layout, key_bindings=self._build_key_bindings())
+        menu = CompletionsMenu(max_height=_MENU_ROWS, scroll_offset=1)
+        popup = Float(xcursor=True, ycursor=True, content=menu, height=lambda: self._menu_height().preferred)
+        layout = Layout(FloatContainer(content=body, floats=[popup]))
+        return Application(layout=layout, key_bindings=self._build_key_bindings(), before_render=refresh_tasks)
 
     def _build_key_bindings(self):
         kb = KeyBindings()
@@ -200,9 +262,11 @@ class Repl:
 
         @kb.add("escape")
         def _(event):
-            # 请求中打断；空闲时清空输入行
+            # 请求中打断。空闲时先关补全菜单，再按一次才清空输入行。
             if self._task is not None:
                 self._task.cancel()
+            elif self._buffer.complete_state:
+                self._buffer.cancel_completion()
             else:
                 self._clear_input()
 
@@ -217,97 +281,234 @@ class Repl:
             # 循环切换权限模式
             permissions.cycle_mode()
 
-        @kb.add("c-b")
+        # 只有存在前台命令时才接管 Ctrl+B，平时保留它向左移动光标的行为。
+        @kb.add("c-b", filter=Condition(lambda: bool(self._running_jobs(background=False))))
         def _(event):
-            # 把正在前台跑的命令转入后台，工具调用会立即带着 job id 返回
             self.state.job_registry.move_to_background()
 
-        # Windows 用 Alt+V 粘贴图片，保留 Ctrl+V 粘贴文本
-        image_paste_keys = ("escape", "v") if platform.system() == "Windows" else ("c-v",)
+        # Windows 终端的 Alt+V 产生 Escape、v 两个键，保留 Ctrl+V 粘贴文字。
+        paste_keys = ("escape", "v") if platform.system() == "Windows" else ("c-v",)
 
-        @kb.add(*image_paste_keys)
+        @kb.add(*paste_keys)
         def _(event):
-            image = images.read_clipboard_image()
-            if image is None:
-                return
-            # 添加图片附件，并在输入框中显示占位符
-            self._pending_images.append(image)
-            self._buffer.insert_text(f"[Image #{len(self._pending_images)}]")
+            # 先固定光标位置。即便剪贴板较慢，后续输入也不会跑到图片前面。
+            number = len(self._pending_images) + 1
+            while f"[Image #{number}]" in self._buffer.text:
+                number += 1
+            marker = f"[Image #{number}]"
+            self._pending_images[marker] = self.app.create_background_task(self._read_image())
+            self._buffer.insert_text(marker)
 
-        @kb.add("backspace")
+        @kb.add("backspace", filter=Condition(lambda: self._image_at_cursor(-1) is not None))
+        @kb.add("delete", filter=Condition(lambda: self._image_at_cursor(0) is not None))
         def _(event):
-            # 光标正好停在占位符后面时，整段删掉，并把它对应的那张图也移除
-            match = _IMAGE_PLACEHOLDER_AT_END.search(self._buffer.document.text_before_cursor)
-            if match is None:
-                self._buffer.delete_before_cursor(1)
-                return
-            self._buffer.delete_before_cursor(len(match.group()))
-            index = int(match.group(1)) - 1
-            if 0 <= index < len(self._pending_images):
-                self._pending_images.pop(index)
-            self._renumber_placeholders()
+            offset = -1 if event.key_sequence[-1].key == Keys.Backspace else 0
+            self._remove_image(self._image_at_cursor(offset))
 
         return kb
 
-    def _renumber_placeholders(self):
-        # 删掉中间某张图后，剩下的占位符重新编号，编号和 _pending_images 的下标始终对得上
-        seq = iter(range(1, len(self._pending_images) + 1))
+    def _image_at_cursor(self, offset):
+        if not self._pending_images:
+            return None
+        pos = self._buffer.cursor_position + offset
+        for match in images.IMAGE_PLACEHOLDER.finditer(self._buffer.text):
+            if match.start() <= pos < match.end() and match.group() in self._pending_images:
+                return match
+        return None
+
+    def _discard_empty_draft(self, buffer):
+        # Ctrl+U 剪空输入行后，手动输入同编号文字也不能重新带上之前的图。
+        if not buffer.text:
+            self._pending_images.clear()
+
+    async def _read_image(self):
+        image = await asyncio.to_thread(images.read_clipboard_image)
+        if image is None:
+            console.print("未能从剪贴板读取图片。", style="yellow")
+            # 这次读取结束前草稿可能已提交、清空或重新编号，只移除属于本次的标记。
+            for match in images.IMAGE_PLACEHOLDER.finditer(self._buffer.text):
+                if self._pending_images.get(match.group()) is asyncio.current_task():
+                    self._remove_image(match)
+                    self.app.invalidate()
+                    break
+        return image
+
+    def _remove_image(self, match):
+        # 读取失败时，光标可能已越过占位符。只减去光标之前被移除的长度。
         cursor = self._buffer.cursor_position
-        self._buffer.text = _IMAGE_PLACEHOLDER.sub(
-            lambda _: f"[Image #{next(seq)}]", self._buffer.text
-        )
-        self._buffer.cursor_position = min(cursor, len(self._buffer.text))
+        cursor -= max(0, min(cursor, match.end()) - match.start())
+        text = self._buffer.text[:match.start()] + self._buffer.text[match.end():]
+        text, self._pending_images = self._number_images(text, self._pending_images)
+        self._buffer.document = Document(text, cursor_position=min(cursor, len(text)))
+
+    @staticmethod
+    def _number_images(text, pending):
+        """按可见顺序重新绑定，删掉或被剪切的占位符不携带附件。"""
+        kept = {}
+        numbers = {}
+        for match in images.IMAGE_PLACEHOLDER.finditer(text):
+            marker = match.group()
+            if pending.get(marker) is not None and marker not in numbers:
+                numbers[marker] = f"[Image #{len(kept) + 1}]"
+                kept[numbers[marker]] = pending[marker]
+
+        def replace(match):
+            marker = match.group()
+            if marker in numbers:
+                return numbers[marker]
+            if marker in pending:
+                return ""
+            # 用户手打的文字或恢复历史中的旧编号，不能指向刚重排的图片。
+            if marker in kept:
+                return f"[未附图 #{match[1]}]"
+            return marker
+
+        return images.IMAGE_PLACEHOLDER.sub(replace, text), kept
 
     def _clear_input(self):
-        # 清空输入行时连同已粘贴的图片一起丢掉，否则占位符没了图还留着，会跟下一条消息一起发出去
+        self._pending_images = {}
         self._buffer.reset()
-        self._pending_images.clear()
+
+    async def _submit_images(self, text, *, pending):
+        # 回车可能比读取图片更早。等这轮附件就绪，不占用下一轮草稿。
+        for marker, item in pending.items():
+            if isinstance(item, asyncio.Task):
+                pending[marker] = await item
+        text, pending = self._number_images(text, pending)
+        text = text.strip()
+        if not text:
+            return
+        # 上下键只翻文字。旧标记不能绑定到新草稿里同编号的图片。
+        history = images.IMAGE_PLACEHOLDER.sub(
+            lambda m: "[已发送图片]" if m.group() in pending else f"[未附图 #{m[1]}]", text
+        )
+        self._buffer.history.append_string(history)
+        if not self._buffer.text:
+            # 上次重绘时历史可能还没包含本轮。按 ↑ 前刷新，不覆盖读取期间的新草稿。
+            self._buffer.reset()
+            self._buffer.load_history_if_not_yet_loaded()
+        self._echo_input(text)
+        if pending:
+            await self._on_submit(text, attachments=list(pending.values()))
+        else:
+            await self._on_submit(text)
 
     def _on_enter(self):
-        # 补全菜单正开着且有高亮项时，回车先采纳补全，不提交输入
-        if self._buffer.complete_state and self._buffer.complete_state.current_completion:
-            self._buffer.apply_completion(self._buffer.complete_state.current_completion)
+        # ↑↓ 高亮后第一次回车只采纳文件名，下一次回车才提交。
+        state = self._buffer.complete_state
+        if state and state.current_completion:
+            self._buffer.apply_completion(state.current_completion)
+            if not self._buffer.document.text_after_cursor:
+                self._buffer.insert_text(" ")
             return
         text = self._buffer.text.strip()
-        # /btw 不占用主任务，主 agent 正在运行时也能提问
-        if text.split(" ", 1)[0] == "/btw":
+        # 先检查命令名，再判断主任务是否空闲。/subtask 等其他命令仍需等到本轮结束。
+        if text and text.split(maxsplit=1)[0] == "/btw":
             self._submit_side_question(text)
             return
-        # 请求中不接受新提交（输入框仍在，只是回车不触发新一轮）
         if self._task is not None:
             return
         if not text:
             self._clear_input()
             return
-        # 存进输入历史，清空输入行
-        self._buffer.history.append_string(text)
-        self._buffer.reset()
+        if self._pending_images:
+            text, pending = self._number_images(text, self._pending_images)
+            if pending:
+                self._clear_input()
+                self._start_turn(text, partial(self._submit_images, pending=pending))
+                return
+        self._buffer.history.append_string(images.IMAGE_PLACEHOLDER.sub(r"[未附图 #\1]", text))
+        self._clear_input()
         # 把这行回显到上方滚动区，留下记录（输入框常驻，不回显的话提交后这行就没了）
         self._echo_input(text)
-        # 攒着的图片跟这轮输入一起交出去，交完清空，下一轮重新攒
-        attachments = self._pending_images
-        self._pending_images = []
-        # 把处理丢进后台任务，回车处理立刻返回，输入框继续渲染、随时能打断
-        self._task = self.app.create_background_task(self._process(text, attachments=attachments))
+        self._start_turn(text, self._on_submit)
 
     def _submit_side_question(self, text):
         if self._side_task is not None:
-            console.print("[yellow]上一个 /btw 还没回答完[/]\n")
+            console.print("上一个 /btw 还没回答完，请稍后再提交。", style="yellow")
             return
-        self._buffer.history.append_string(text)
-        # /btw 不支持图片，连同粘贴的图片一起清掉，免得混进下一条消息
+        if self._pending_images:
+            # 只移除这份草稿里真正粘贴的图。临时提问不等待剪贴板，也不把图交给下一轮。
+            plain_text = images.IMAGE_PLACEHOLDER.sub(
+                lambda m: "" if m.group() in self._pending_images else m.group(), text,
+            ).strip()
+            if plain_text != text:
+                text = plain_text
+                console.print("/btw 只支持文字，已忽略粘贴的图片。", style="yellow")
+            for item in self._pending_images.values():
+                if isinstance(item, asyncio.Task):
+                    item.cancel()
+        self._buffer.history.append_string(images.IMAGE_PLACEHOLDER.sub(r"[未附图 #\1]", text))
         self._clear_input()
         self._echo_input(text)
-        # 单独开一个后台任务，不碰 _task：主 agent 照常运行，ESC 打断的也只是主 agent
+        self._side_exchanges = getattr(self.state, "btw_exchanges", None)
         self._side_task = self.app.create_background_task(self._process_side(text))
+        self._side_task.add_done_callback(self._side_finished)
+
+    def _same_side_session(self):
+        return self._side_exchanges is getattr(self.state, "btw_exchanges", None)
 
     async def _process_side(self, text):
+        if not self._same_side_session():
+            return
         try:
-            await self._on_submit(text, [])
-        except Exception as e:
-            console.print(f"\n[bold red]✗ {type(e).__name__}: {e}[/]\n")
-        finally:
-            self._side_task = None
+            await self._on_submit(text)
+        except Exception as exc:
+            # 模型服务的原始异常可能包含凭据或请求正文。
+            if self._same_side_session():
+                console.print(f"✗ /btw 提问失败（{type(exc).__name__}）", style="bold red", markup=False)
+
+    def _side_finished(self, task):
+        # 协程尚未启动就被取消时也要清理，不能调用会重置主任务流式输出的 _finished。
+        self._side_task = None
+        self._side_exchanges = None
+        self.app.invalidate()
+
+    @property
+    def is_idle(self) -> bool:
+        """仅在输入框运行且没有其他轮次时接收系统通知。"""
+        return (
+            self.app.is_running and not self.app.is_done
+            and self._on_system is not None and self._task is None
+        )
+
+    def submit_system(self, text: str, *, jobs=()) -> bool:
+        """自动通知与键盘输入互斥，但不改用户的草稿和输入历史。"""
+        if not self.is_idle:
+            return False
+        preview = text if len(text) <= 250 else text[:250] + "…"
+        print_step("[dim]◇ system[/]", f"[dim]{escape(preview)}[/]")
+        # 保留生成这段文字时的任务快照。等回调真正开始时，可能已有别的命令结束。
+        handler = partial(self._on_system, jobs=jobs) if jobs else self._on_system
+        self._start_turn(text, handler)
+        return True
+
+    def submit_approval(self, request):
+        """由空闲监听调用。沿用输入框的互斥机制，保留用户正在输入的草稿。"""
+        async def review(req):
+            if req.future.done() or req.job.status != "running":
+                return
+            choice = await permissions.prompt_approval(
+                req.tool_name, req.args, requester=f"子 Agent {req.job.description!r}（{req.job.id}）请求操作。"
+            )
+            if not req.future.done():
+                req.future.set_result(choice)
+
+        def deny_if_interrupted(_):
+            # 菜单异常或协程尚未启动就被取消，不能让子 Agent 永远等待。
+            if not request.future.done():
+                request.future.set_result("deny")
+
+        if not self.is_idle:
+            deny_if_interrupted(None)
+            return
+        self._start_turn(request, review)
+        self._task.add_done_callback(deny_if_interrupted)
+
+    def _start_turn(self, text, handler):
+        # 两种输入共享同一个可中断任务，按 Esc 或 Ctrl+C 都能恢复到空闲状态。
+        self._task = self.app.create_background_task(self._process(text, handler))
+        self._task.add_done_callback(self._finished)
 
     def _echo_input(self, text):
         # 回显刚提交的一行：上下分割线夹住 ❯ 文本，和输入框观感一致
@@ -317,66 +518,55 @@ class Repl:
         console.print(f"[bright_black]{rule}[/]")
         console.print()
 
-    async def _process(self, text, handler=None, attachments=None):
-        # 后台任务：交给对应回调（默认是用户输入的 on_submit），统一兜住打断和异常
-        handler = handler or self._on_submit
+    async def _process(self, text, handler):
         try:
-            await handler(text, attachments or [])
+            await handler(text)
         except asyncio.CancelledError:
-            console.print("\n[bold yellow]已中断[/]\n")
+            console.print("\n已中断本轮任务\n", style="bold yellow")
         except Exception as e:
-            console.print(f"\n[bold red]✗ {type(e).__name__}: {e}[/]\n")
-        finally:
-            self._task = None
-            self.working = False
-            # /rewind 回退对话后把原输入回填到输入框，用户改一改就能重发
-            if self.state.pending_input:
-                self._buffer.text = self.state.pending_input
-                self._buffer.cursor_position = len(self.state.pending_input)
-                self.state.pending_input = ""
-            self.app.invalidate()
+            console.print(f"\n✗ {type(e).__name__}: {e}\n", style="bold red", markup=False)
 
-    def preview_line(self, text: str) -> None:
-        self._stream_line = text.expandtabs()
+    def _finished(self, task):
+        # 即便刚按下回车就取消，协程还没开始，也要恢复输入。
+        self._task = None
+        if self._side_task is not None and not self._same_side_session():
+            self._side_task.cancel()
+        self.working = False
+        self._partial = ""
+        prompt = getattr(self.state, "pending_input", "")
+        if prompt:
+            # 只回填，不提交。用户可以修改原问题后重新开始这一轮。
+            self._buffer.reset(Document(prompt, cursor_position=len(prompt)))
+            attachments = getattr(self.state, "pending_attachments", [])
+            self._pending_images = {f"[Image #{i}]": item for i, item in enumerate(attachments, 1)}
+            if attachments:
+                self.state.pending_attachments = []
+            self.state.pending_input = ""
         self.app.invalidate()
 
     def start_working(self):
-        # 进入请求中状态，上方显示 working...；请求结束 / 被打断后由 _process 的 finally 统一清掉
+        # 请求结束或被打断后由 _finished 统一清理。
         self.working = True
         self._work_start = time.monotonic()
         self.app.invalidate()
-
-    @property
-    def is_idle(self):
-        return self._task is None
-
-    def submit_system(self, text) -> None:
-        """
-        提交一轮系统触发的对话（如后台 job 完成通知）；由调用方先确认 is_idle。
-        """
-        print_system_text(text)
-        self._task = self.app.create_background_task(self._process(text, self._on_system))
 
     def exit(self):
         # 结束常驻输入区（/exit 命令用）
         self.app.exit()
 
-    async def run(self, on_submit, on_system):
-        # 运行 REPL 直到用户退出；on_submit 处理用户输入，on_system 处理系统触发的对话轮
+    async def run(self, on_submit, on_system=None):
+        # 运行 REPL 直到用户退出；普通输入和后台完成通知各自交给对应的回调。
         self._on_submit = on_submit
         self._on_system = on_system
         # 转圈动画的心跳：请求期间定时重绘
-        ticker = asyncio.ensure_future(self._tick())
+        ticker = asyncio.create_task(self._tick())
         try:
-            # patch_stdout 默认合并 200ms 的输出，容易让已完成的行落后于下一行的预览。
-            with (
-                StdoutProxy(raw=True, sleep_between_writes=0.02) as proxy,
-                redirect_stdout(proxy),
-                redirect_stderr(proxy),
-            ):
+            # patch_stdout 让 Agent 的 rich 输出打印在输入框上方而不是冲掉它
+            with patch_stdout(raw=True):
                 await self.app.run_async()
         finally:
             ticker.cancel()
+            await ticker
 
     async def _tick(self):
         try:

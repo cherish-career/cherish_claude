@@ -1,18 +1,12 @@
+import asyncio
 import difflib
-import os
-import time
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any, Callable, Optional
+from typing import Awaitable, Callable, Optional
 
 import questionary
-from prompt_toolkit.application import Application, in_terminal
+from prompt_toolkit.application import in_terminal
 from pydantic_ai import BinaryContent
-from prompt_toolkit.formatted_text import FormattedText
-from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.layout import HSplit, Layout, Window
-from prompt_toolkit.layout.controls import FormattedTextControl
-from prompt_toolkit.styles import Style
+from pydantic_ai.run import AgentRun
 from rich.markdown import Heading, Markdown
 from rich.markup import escape
 from rich.padding import Padding
@@ -20,19 +14,20 @@ from rich.padding import Padding
 import btw
 import compact
 import fork
+import images
 import mcp_servers
 import permissions
 import plan_mode
 import session
 import subagents
-from agent import ReadFileState, agent
-from agent.deps import AgentDeps
-from agent.hooks import cache_safe_params
+from agent import AgentDeps, ReadFileState, agent
+from agent.deps import CacheSafeParams
 from background_jobs import JobRegistry
-from file_history import FileHistory
+from file_history import Checkpoint, FileHistory
 from memory import background, recall, store
 from tasks_store import TasksStore
 from .render import console, print_step, print_welcome_banner
+from .rewind import pick_channel, pick_checkpoint
 
 
 class LeftAlignedHeading(Heading):
@@ -58,40 +53,39 @@ class SessionState:
     input_tokens: int = 0
     output_tokens: int = 0
     model_name: str = ""
-    # 当前会话 ID，决定对话历史写入哪个 jsonl 文件
-    session_id: str = ""
     # 最近一轮 user input 触发的所有 model API 调用记录
     last_api_calls: list = field(default_factory=list)
-    # 本会话的 readFileState，注入给文件工具；切换会话时换上新实例
-    read_file_state: ReadFileState = field(default_factory=ReadFileState)
-    # 本会话的 TasksStore，注入给 task 工具；落盘在 ~/.cherish-code/tasks/<session_id>/，所以必须由 main 显式构造传入
-    tasks_store: TasksStore | None = None
-    # 本会话已召回注入过的记忆文件名，同一条记忆不重复注入
-    surfaced_memories: set = field(default_factory=set)
-    # 本会话的文件检查点，/rewind 靠它回退文件和对话；由 main 构造传入
-    file_history: FileHistory | None = None
-    # 本会话的后台 job 注册表，注入给 shell 工具；由 main 构造传入
-    job_registry: JobRegistry | None = None
-    # /rewind 回退对话后待回填输入框的原 prompt，Repl 在命令结束后消费
+    session_id: str = field(default_factory=session.new_session_id)
+    # 仅供当前会话内的文件工具共享，不持久化，也不在打印状态时展开文件内容。
+    read_file_state: ReadFileState = field(default_factory=ReadFileState, repr=False)
+    tasks_store: TasksStore = field(init=False, repr=False, compare=False)
+    job_registry: JobRegistry = field(init=False, repr=False, compare=False)
+    # 文件按项目保存，是否已注入则按会话去重。
+    surfaced_memories: set[str] = field(default_factory=set)
+    file_history: FileHistory = field(init=False, repr=False, compare=False)
     pending_input: str = ""
-    # 自动压缩连续失败的次数，达到上限后不再重试
+    pending_attachments: list[BinaryContent] = field(default_factory=list, repr=False)
     compact_failures: int = 0
-    # 主 agent 正在进行的那次运行，空闲时为 None；/btw 从它取主对话此刻的快照
-    live_run: Any = None
-    # 本会话的 /btw 问答记录，每项是 (问题, 回答)
-    btw_exchanges: list = field(default_factory=list)
+    # 分支只使用当前会话的上下文。运行对象、请求快照和临时问答均不写入主会话。
+    live_run: AgentRun | None = field(default=None, repr=False, compare=False)
+    cache_safe_params: CacheSafeParams | None = field(default=None, repr=False, compare=False)
+    btw_exchanges: list[tuple[str, str]] = field(default_factory=list, repr=False)
+
+    def __post_init__(self):
+        # dataclass 先生成 session_id，再用它找到同一会话的任务目录。
+        self.tasks_store = TasksStore(self.session_id)
+        self.job_registry = JobRegistry(self.session_id)
+        self.file_history = FileHistory(self.session_id)
 
     def agent_deps(self) -> AgentDeps:
-        """
-        把本会话的 readFileState、tasksStore、文件检查点、job 注册表和 plan 文件路径打包成 AgentDeps，
-        主 agent 每轮运行、/subtask 派 fork 都用它。
-        """
+        """主对话和手动 /subtask 从同一份会话状态出发。每轮的通知、记忆等暂存区独立。"""
         return AgentDeps(
             read_file_state=self.read_file_state,
             tasks_store=self.tasks_store,
             file_history=self.file_history,
             job_registry=self.job_registry,
             plan_file=plan_mode.plan_file_path(self.session_id),
+            cache_safe_params=self.cache_safe_params,
         )
 
 
@@ -100,8 +94,7 @@ class Command:
     name: str
     description: str
     # handler 返回 False 表示主循环应当退出
-    handler: Callable[..., bool]
-    # 是否接收命令名后面的参数串（如 /compact 的补充指令）
+    handler: Callable[..., bool | Awaitable[bool]]
     takes_args: bool = False
 
 
@@ -109,7 +102,7 @@ def _truncate(text, limit: int = 120) -> str:
     """
     截断并 escape，用于 tool 参数 / 返回值 / 用户输入这类可能过长的内容。
     """
-    text = str(text).strip()
+    text = str(images.describe(text)).strip()
     text = text if len(text) <= limit else text[:limit] + "..."
     return escape(text)
 
@@ -119,6 +112,39 @@ def _full(text) -> str:
     完整显示，只做 escape 不截断，用于 thinking 和 assistant text 这种用户关心的内容。
     """
     return escape(str(text).strip())
+
+
+def _file_error(part) -> bool:
+    """部分文件错误按普通字符串交给模型，终端仍要显示失败。"""
+    if not isinstance(part.content, str):
+        return False
+    return part.tool_name in ("read_file", "edit_file", "write_file") and part.content.startswith(
+        ("错误：", "警告：", f"工具 {part.tool_name} 执行出错")
+    )
+
+
+def _task_result(name: str, content) -> str | None:
+    """压缩终端里的任务结果，模型和会话保留完整的结构化数据。"""
+    if name == "task_list" and isinstance(content, list):
+        tasks = content
+    elif isinstance(content, dict):
+        if content.get("deleted"):
+            return f"已删除任务 #{content['task_id']}"
+        tasks = [content.get("task", content)]
+    else:
+        return None
+    lines = []
+    for task in tasks:
+        if not isinstance(task, dict) or "id" not in task or "subject" not in task:
+            return None
+        status = task.get("status", "pending")
+        lines.append(f"#{task['id']} [{status}] {task['subject']}")
+        if name == "task_get":
+            lines.append(f"  {task.get('description', '')}")
+        for field, label in (("blocked_by", "前置任务"), ("blocks", "后续任务")):
+            if task.get(field):
+                lines.append(f"  {label} " + "、".join(f"#{tid}" for tid in task[field]))
+    return "\n".join(lines) or "当前会话没有任务"
 
 
 def _format_part_line(part) -> Optional[str]:
@@ -140,13 +166,33 @@ def _format_part_line(part) -> Optional[str]:
         # assistant 是用户最关心的最终回答，完整显示
         return f"[green]● assistant[/]\n  {_full(content)}"
     if kind == "tool-call":
+        if part.tool_name == "ask_user_question":
+            return "[cyan]? 主动提问[/]\n  [dim]ask_user_question[/]"
+        if part.tool_name == "read_file" and part.tool_call_id.startswith("mention_"):
+            return f"[cyan]@ 引用文件[/]\n  {_truncate(part.args_as_dict().get('path', ''), 500)}"
         # 命令、路径动辄上百字符，参数放宽到 500 字符再截断
         return f"[yellow]⏺ tool_call[/]\n  [yellow dim]{part.tool_name}({_truncate(part.args, 500)})[/]"
+    if kind == "tool-return" and part.metadata == {"denied": True}:
+        return f"[yellow]✘ 已拒绝[/]\n  {part.tool_name}（未执行）"
+    if kind == "tool-return" and part.metadata == {"auto_blocked": True}:
+        return f"[red]✘ 自动拦截[/]\n  {_truncate(part.content)}"
     if kind == "tool-return" and part.outcome == "retried":
-        # 工具抛 ModelRetry 后，SDK 把错误作为 outcome 为 retried 的工具结果反馈给模型，标签用 ✘ 表示这次调用失败
+        # 工具抛 ModelRetry 后，SDK 把错误作为 outcome 为 retried 的工具结果反馈给模型
         return f"[yellow]✘ tool_retry[/]\n  [yellow dim]{part.tool_name} -> {_truncate(part.content)}[/]"
+    if kind == "tool-return" and (part.outcome != "success" or _file_error(part)):
+        return f"[red]✘ tool_return[/]\n  {part.tool_name} -> {_truncate(part.content)}"
+    if kind == "tool-return" and part.tool_name in permissions.TASK_TOOLS:
+        summary = _task_result(part.tool_name, part.content)
+        if summary is not None:
+            return f"[magenta]✔ {part.tool_name}[/]\n  {_full(summary)}"
+    if kind == "tool-return" and part.tool_name == "ask_user_question":
+        content = str(part.content)
+        if content.startswith("用户取消了提问"):
+            return "[yellow]已取消提问[/]\n  未提交答案"
+        if content.startswith("用户回答如下："):
+            answers = content.removeprefix("用户回答如下：\n").removesuffix("\n请基于这些回答继续。")
+            return f"[cyan]✔ 已提交回答[/]\n  {_full(answers)}"
     if kind == "tool-return":
-        # 工具成功返回，标签用 ✔
         return f"[magenta]✔ tool_return[/]\n  [magenta dim]{part.tool_name} -> {_truncate(part.content)}[/]"
     return None
 
@@ -160,83 +206,68 @@ def print_assistant_markdown(content: str) -> None:
     console.print(Padding(Markdown(content), (0, 0, 0, 2)))
 
 
-# read / write 内容预览最多显示的行数，超出的折叠成「… +N 行」
 _PREVIEW_MAX_LINES = 8
 
 
-def _preview_numbered(content: str) -> Optional[str]:
-    """
-    把内容加绿色行号、截断成预览，用于 write_file 的写入内容展示。
-    """
+def _preview_numbered(content: str, *, numbered: bool = False) -> str:
+    """只折叠终端预览。读取结果已有真实行号，写入预览从 1 开始编号。"""
     lines = content.splitlines()
-    if not lines:
-        return None
     width = len(str(len(lines)))
-    shown = lines[:_PREVIEW_MAX_LINES]
-    out = [f"  [green]{i:>{width}}[/] {escape(ln)}" for i, ln in enumerate(shown, 1)]
+    out = []
+    for i, line in enumerate(lines[:_PREVIEW_MAX_LINES], 1):
+        if numbered:
+            out.append(f"[dim]{escape(line)}[/]")
+        else:
+            out.append(f"[green]{i:>{width}}[/] {escape(line)}")
     if len(lines) > _PREVIEW_MAX_LINES:
-        out.append(f"  [dim]… +{len(lines) - _PREVIEW_MAX_LINES} 行[/]")
-    return "\n".join(out)
+        out.append(f"[dim]… +{len(lines) - _PREVIEW_MAX_LINES} 行[/]")
+    return "\n".join(out) or "[dim](空文件)[/]"
 
 
 def _preview_diff(old: str, new: str) -> str:
-    """
-    用 difflib 把 old -> new 渲染成红绿 diff：删除行红、新增行绿、不变行 dim。
-    """
+    """显示提议的改动。跳过 ndiff 自带的字符级提示行。"""
+    before, after = old.splitlines(), new.splitlines()
+    if old != new and before == after:
+        # 仅换行符改变时，保留可见的转义字符，否则预览看起来没有变化。
+        before, after = [repr(old)], [repr(new)]
+    colors = {"- ": "red", "+ ": "green", "  ": "dim"}
     out = []
-    for line in difflib.ndiff(old.splitlines(), new.splitlines()):
-        tag, body = line[:2], escape(line[2:])
-        if tag == "- ":
-            out.append(f"  [red]- {body}[/]")
-        elif tag == "+ ":
-            out.append(f"  [green]+ {body}[/]")
-        elif tag == "  ":
-            out.append(f"  [dim]  {body}[/]")
-        # "? " 是 difflib 的字符级提示行，跳过不显示
+    for line in difflib.ndiff(before, after):
+        tag = line[:2]
+        if tag in colors:
+            out.append(f"[{colors[tag]}]{tag}{escape(line[2:])}[/]")
     return "\n".join(out)
 
 
 def _print_file_op(part) -> bool:
-    """
-    文件工具的富展示：edit 红绿 diff、write 带行号写入预览、read 带行号读取结果。返回 True 表示已处理。
-    """
-    # 这里按工具名特判，没像 permissions 那样建注册表：展示逻辑依赖 rich，若让工具层注册渲染器，agent 层就会反向依赖 UI 层，得不偿失
-    kind = part.part_kind
-    if kind == "tool-call" and part.tool_name in ("edit_file", "write_file"):
+    """工具请求先展示计划，实际是否成功以后续 tool-return 为准。"""
+    if part.part_kind == "tool-call" and part.tool_name in ("edit_file", "write_file"):
         args = part.args_as_dict()
-        path = escape(str(args.get("path", "")))
-        # edit / write 的标签行与「工具名(路径)」内容行格式一致，统一打印，只有下方的预览不同
-        console.print("[yellow]⏺ tool_call[/]")
-        console.print(Padding(f"[yellow dim]{part.tool_name}({path})[/]", (0, 0, 0, 2)))
-        if part.tool_name == "edit_file":
-            console.print(_preview_diff(args.get("old_string", ""), args.get("new_string", "")))
+        is_edit = part.tool_name == "edit_file"
+        fields = ("path", "old_string", "new_string") if is_edit else ("path", "content")
+        # 工具参数此时尚未经过框架校验。无效参数保留原始显示，交给框架纠错。
+        if not all(isinstance(args.get(key), str) for key in fields):
+            return False
+        path = escape(args["path"])
+        if is_edit:
+            preview = _preview_diff(args["old_string"], args["new_string"])
+            if args.get("replace_all") is True:
+                path += ", replace_all=true"
         else:
-            block = _preview_numbered(args.get("content", ""))
-            if block:
-                console.print(block)
+            preview = _preview_numbered(args["content"])
+        print_step("[yellow]⏺ tool_call[/]", f"[yellow dim]{part.tool_name}({path})[/]\n{preview}")
         return True
-    if kind == "tool-return" and part.tool_name == "read_file" and part.outcome != "retried":
-        # read_file 的返回已经是带行号的内容，按行截断预览
-        console.print("[magenta]✔ tool_return[/]")
-        console.print(Padding("[magenta dim]read_file[/]", (0, 0, 0, 2)))
-        # 图片返回的是二进制，直接打会刷屏，只报一行尺寸信息
-        if isinstance(part.content, BinaryContent):
-            size = len(part.content.data) / 1024
-            console.print(f"  [magenta dim]图片 {part.content.media_type}，{size:.0f} KB[/]")
-            return True
-        lines = str(part.content).splitlines()
-        for ln in lines[:_PREVIEW_MAX_LINES]:
-            console.print(f"  [dim]{escape(ln)}[/]")
-        if len(lines) > _PREVIEW_MAX_LINES:
-            console.print(f"  [dim]… +{len(lines) - _PREVIEW_MAX_LINES} 行[/]")
+    if part.part_kind == "tool-return" and part.tool_name == "read_file":
+        if part.outcome != "success" or part.metadata or _file_error(part):
+            return False
+        preview = _preview_numbered(str(images.describe(part.content)), numbered=True)
+        print_step("[magenta]✔ tool_return[/]", f"[magenta dim]read_file[/]\n{preview}")
         return True
     return False
 
 
 def print_part(part) -> None:
-    """
-    渲染单个消息 part：assistant 文本走 Markdown，文件操作走富展示，其余 part 是单行文本。
-    """
+    """实时输出与历史回放共用同一套 Markdown、文件预览和工具状态展示。"""
     if part.part_kind == "text":
         content = (part.content or "").strip()
         if content:
@@ -244,27 +275,13 @@ def print_part(part) -> None:
             # 每个 role block 末尾留一个空行，块与块之间不那么挤
             console.print()
         return
-    # 文件工具（read / edit / write）走专门的富展示
     if _print_file_op(part):
-        console.print()
         return
     line = _format_part_line(part)
     if line:
         label, _, body = line.partition("\n")
         # body 形如 "  [markup]…"，去掉字面前导 2 空格，交给 print_step 用 Padding 缩进（折行续行也保持缩进）
         print_step(label, body[2:])
-
-
-def print_agent_steps(new_messages) -> None:
-    """
-    主循环里调用：显示这一轮 Agent 新增的中间过程（thinking、文本、工具调用、工具返回）。
-    """
-    for msg in new_messages:
-        for part in msg.parts:
-            # 主循环里不重复显示用户刚刚输入的内容
-            if part.part_kind == "user-prompt":
-                continue
-            print_part(part)
 
 
 def cmd_exit(state: SessionState) -> bool:
@@ -280,428 +297,333 @@ def cmd_help(state: SessionState) -> bool:
     return True
 
 
-def _swap_job_registry(state: SessionState) -> JobRegistry:
-    """
-    终止旧会话还在跑的 job（它们是跟着会话走的真进程），换一份新注册表。
-    """
+def _swap_job_registry(state: SessionState, session_id: str) -> None:
+    """日志可保留，运行中的进程和未发送的通知不跨会话。"""
     killed = state.job_registry.shutdown()
     if killed:
-        console.print(f"[dim]已终止 {killed} 个还在运行的后台 job[/]")
-    return JobRegistry(session_id=state.session_id)
+        console.print(f"已终止旧会话中 {killed} 个运行中的任务。", style="dim")
+    state.job_registry = JobRegistry(session_id)
+    state.cache_safe_params = None
 
 
 def cmd_new(state: SessionState) -> bool:
-    """
-    开启新会话：清空历史、token 计数、API 调用记录，换一个新的会话 ID。
-    """
+    """换一个会话 ID，清空内存状态，保留旧会话文件。"""
+    session_id = session.new_session_id()
+    tasks_store = TasksStore(session_id)
+    file_history = FileHistory(session_id)
+    _swap_job_registry(state, session_id)
+    state.tasks_store = tasks_store
+    state.file_history = file_history
+    state.pending_input = ""
+    state.pending_attachments = []
+    state.compact_failures = 0
+    state.session_id = session_id
+    state.read_file_state = ReadFileState()
+    state.btw_exchanges = []
     state.history.clear()
+    state.surfaced_memories.clear()
     state.input_tokens = 0
     state.output_tokens = 0
     state.last_api_calls.clear()
-    state.compact_failures = 0
-    state.session_id = session.new_session_id()
-    # 权限白名单是会话级的，「本会话不再询问」不该带进新会话
     permissions.state.session_allowed.clear()
-    # readFileState 也是会话级的，新会话从空白开始，旧会话读过的文件不带进来
-    state.read_file_state = ReadFileState()
-    # TasksStore 按会话隔离落盘（~/.cherish-code/tasks/<session_id>/），换会话同时换一份新的，task 面板会在下一次重绘时反映新 store
-    state.tasks_store = TasksStore(session_id=state.session_id)
-    # 召回去重集合是会话级的，新会话里旧记忆可以重新被召回
-    state.surfaced_memories = set()
-    # 文件检查点也按会话隔离，新会话从零开始记
-    state.file_history = FileHistory(session_id=state.session_id)
-    # 后台 job 不跨会话：终止旧的，换新注册表
-    state.job_registry = _swap_job_registry(state)
-    # /btw 问答是会话级的，新会话从空白开始
-    state.btw_exchanges = []
     console.print("已开启新会话\n")
     return True
 
 
-def _one_line(text, limit: int = 50) -> str:
-    """
-    压掉空白折成一行并截断；给 prompt_toolkit 用的纯文本，不做 Rich escape。
-    """
-    text = " ".join(str(text).split())
-    return text if len(text) <= limit else text[:limit] + "..."
-
-
 def _summary_line(mtime, prompt: str) -> str:
-    """
-    拼一条会话列表的展示文本：修改时间 + 首条用户输入摘要。
-    """
-    return f"{mtime:%m-%d %H:%M}  {_one_line(prompt)}"
+    prompt = " ".join(prompt.split())
+    if len(prompt) > 50:
+        prompt = prompt[:50] + "..."
+    return f"{mtime:%m-%d %H:%M}  {prompt}"
 
 
-def _recount_tokens(state: SessionState) -> None:
-    """
-    按对话历史重算会话的 token 用量，每条模型回复都带 usage。
-    历史被整体替换的地方调用（/resume 恢复历史、/rewind 截断历史）。
-    """
-    state.input_tokens = sum(
-        m.usage.input_tokens for m in state.history if m.kind == "response"
-    )
-    state.output_tokens = sum(
-        m.usage.output_tokens for m in state.history if m.kind == "response"
-    )
+def _replace_history(state: SessionState, history: list, *, session_id: str | None = None) -> None:
+    """恢复会话或回退对话后，从保留的消息重建派生状态。"""
+    tokens = compact.total_tokens(history)
+    surfaced = recall.surfaced_in(history)
+    if session_id is not None:
+        # 先校验目标历史，旧命令顺利终止后才切换。/rewind 沿用本会话的注册表。
+        _swap_job_registry(state, session_id)
+        state.session_id = session_id
+    state.input_tokens, state.output_tokens = tokens
+    state.history = history
+    # 回退对话时也要忘记之后的临时问答。旧请求即便刚好结束也只会写入旧列表。
+    state.btw_exchanges = []
+    state.surfaced_memories = surfaced
+    state.compact_failures = 0
+    state.last_api_calls.clear()
+    state.read_file_state = ReadFileState()
 
 
 async def cmd_resume(state: SessionState) -> bool:
-    """
-    列出当前项目的历史会话，选中后恢复对话历史。
-    它跑在 REPL 的事件循环里，所以是异步的：in_terminal 把终端让给 questionary，结束后再恢复输入框。
-    """
-    sessions = session.list_sessions()
-    if not sessions:
-        console.print("(当前项目还没有历史会话)\n")
+    """选择历史会话，恢复上下文和用量，再回放已经保存的消息。"""
+    try:
+        sessions = session.list_sessions()
+        if not sessions:
+            console.print("当前项目没有可恢复的历史会话\n")
+            return True
+        choices = [
+            questionary.Choice(title=f"{sid[:8]}  {_summary_line(mtime, prompt)}", value=sid)
+            for sid, mtime, prompt in sessions
+        ]
+        # 暂停常驻输入框，把键盘交给会话菜单。
+        async with in_terminal():
+            selected = await questionary.select(
+                "选择会话", choices=choices, instruction="（↑↓ 移动，回车恢复，Ctrl+C 取消）"
+            ).ask_async()
+        if selected is None:
+            return True
+        # 读取和校验都成功后才切换，取消或文件损坏时保留当前会话。
+        history = session.load_history(selected)
+        tasks_store = TasksStore(selected)
+        file_history = FileHistory(selected)
+        _replace_history(state, history, session_id=selected)
+    except (EOFError, KeyboardInterrupt):
+        return True
+    except (OSError, ValueError):
+        console.print("无法恢复会话，请检查会话文件和后台命令。当前会话未切换。\n", style="bold yellow")
         return True
 
-    choices = [
-        questionary.Choice(title=_summary_line(mtime, prompt), value=sid)
-        for sid, mtime, prompt in sessions
-    ]
-    async with in_terminal():
-        selected = await questionary.select(
-            "选择要恢复的会话（上下键移动，回车确认）：", choices=choices
-        ).ask_async()
-    # 用户按 Ctrl+C 取消选择
-    if selected is None:
-        return True
+    state.tasks_store = tasks_store
+    state.file_history = file_history
+    state.pending_input = ""
+    state.pending_attachments = []
+    permissions.state.session_allowed.clear()  # 只有成功恢复时才清除会话授权。
 
-    # 还原对话历史，并把会话 ID 切换成选中的旧会话，后续消息继续追加到同一个文件
-    state.history = session.load_history(selected)
-    state.session_id = selected
-    # 权限白名单是会话级的，切换会话后清空
-    permissions.state.session_allowed.clear()
-    # readFileState 也是会话级的，切换会话后换上新实例。恢复的历史里虽有读取痕迹，但进程退出后文件可能已变、mtime 不再可信，让模型恢复后首次编辑重读一次更稳
-    state.read_file_state = ReadFileState()
-    # TasksStore 指向当前 session_id 的目录，恢复时直接接上旧 task 列表（每个 task 是独立 JSON，已经落盘）
-    state.tasks_store = TasksStore(session_id=state.session_id)
-    # 召回去重集合按恢复的历史重建，召回过的记忆不再重复注入
-    state.surfaced_memories = recall.surfaced_in(state.history)
-    # 文件检查点随会话恢复：构造函数会加载该会话落盘的 checkpoints.json，旧检查点直接可用
-    state.file_history = FileHistory(session_id=state.session_id)
-    # 后台 job 不跨会话：终止旧的，恢复的会话从一份空注册表开始
-    state.job_registry = _swap_job_registry(state)
-    # /btw 问答不落盘，恢复的会话从空白开始
-    state.btw_exchanges = []
-
-    # 把恢复的会话的 token 用量累加回来
-    _recount_tokens(state)
-    # 最近一轮的 API 调用记录只在进程内有效，没法恢复，清空
-    state.last_api_calls.clear()
-    state.compact_failures = 0
-
-    # 把恢复的对话回放到屏幕上
-    console.print(f"\n已恢复会话 {selected[:8]}，共 {len(state.history)} 条消息：\n")
-    for msg in state.history:
-        # 跳过系统注入的提醒
-        if msg.metadata and msg.metadata.get("is_meta"):
+    console.print(f"\n已恢复会话 {selected[:8]}，共 {len(history)} 条消息\n", markup=False)
+    for msg in history:
+        if (msg.metadata or {}).get("compact_summary") and msg.kind == "response":
+            compact.print_summary(msg.text or "")
             continue
+        if (msg.metadata or {}).get("is_meta"):
+            continue  # 记忆和其他自动提醒保留在历史里，回放时不当作用户提问。
         for part in msg.parts:
-            # 回放和实时输出共用同一套 part 渲染逻辑
             print_part(part)
-    console.print()
     return True
 
 
-# rewind picker 的配色：当前项蓝色高亮，描述与 footer 弱化，增删行数绿/红
-_PICKER_STYLE = Style.from_dict({
-    "question": "bold",
-    "label-current": "#3b82f6 bold",
-    "label": "",
-    "desc": "#6b7280",
-    "plus": "#10b981",
-    "minus": "#ef4444",
-    "footer": "#6b7280",
-})
+def _pasted_images(message, cp: Checkpoint) -> list[BinaryContent]:
+    """只回填当时粘贴的附件，@ 路径在再次提交时从磁盘读取。"""
+    meta = message.metadata or {}
+    # 失败的提问和下一轮成功提问可能具有相同的历史下标，不能取走下一轮的图片。
+    if meta.get("checkpoint_timestamp") != cp.timestamp or meta.get("is_meta"):
+        return []
+    indices = meta.get("pasted_image_indices")
+    if not isinstance(indices, list) or not message.parts or message.parts[0].part_kind != "user-prompt":
+        return []
+    content = message.parts[0].content
+    if not isinstance(content, (list, tuple)):
+        return []
+    attachments = []
+    for number, position in enumerate(indices, 1):
+        if type(position) is not int or not 0 <= position < len(content):
+            return []
+        image = content[position]
+        if not isinstance(image, BinaryContent) or not image.is_image or f"[Image #{number}]" not in cp.prompt:
+            return []
+        attachments.append(image)
+    return attachments
 
 
-class _ListPicker:
-    """
-    手绘单选 picker，每个选项可以带一行弱化的描述，视觉对齐权限审批的 picker。
-    """
-
-    def __init__(self, question: str, options: list, header: list | None = None):
-        # options 是 (value, label, desc) 列表；desc 是 FormattedText 片段列表，None 表示没有描述行
-        self.question = question
-        self.options = options
-        # header 是渲染在问句和选项之间的 FormattedText 片段
-        self.header = header
-        self.cursor = 0
-        # 选中项的 value；Esc / Ctrl+C 取消时保持 None
-        self.result = None
-        self.app = self._build_app()
-
-    def _render_question(self):
-        return FormattedText([("class:question", self.question)])
-
-    def _render_header(self):
-        return FormattedText(self.header)
-
-    def _render_options(self):
-        lines: list[tuple[str, str]] = []
-        for i, (_value, label, desc) in enumerate(self.options):
-            is_cursor = (i == self.cursor)
-            pointer = "❯" if is_cursor else " "
-            cls_label = "class:label-current" if is_cursor else "class:label"
-            lines.append((cls_label, f" {pointer}  {i + 1}. {label}"))
-            lines.append(("", "\n"))
-            if desc:
-                # 描述行缩进到与 label 文字对齐
-                lines.append(("", "       "))
-                lines.extend(desc)
-                lines.append(("", "\n"))
-        return FormattedText(lines)
-
-    def _render_footer(self):
-        return FormattedText([("class:footer", "  ↑↓ 选择 · Enter 确认 · Esc 取消")])
-
-    def _move(self, delta: int):
-        self.cursor = (self.cursor + delta) % len(self.options)
-
-    def _build_app(self) -> Application:
-        kb = KeyBindings()
-
-        @kb.add("up")
-        @kb.add("k")
-        def _(event):
-            self._move(-1)
-
-        @kb.add("down")
-        @kb.add("j")
-        def _(event):
-            self._move(1)
-
-        @kb.add("enter")
-        def _(event):
-            self.result = self.options[self.cursor][0]
-            self.app.exit()
-
-        @kb.add("escape")
-        @kb.add("c-c")
-        def _(event):
-            self.app.exit()
-
-        windows = [
-            Window(FormattedTextControl(self._render_question), height=1, always_hide_cursor=True),
-            Window(FormattedTextControl(self._render_options), dont_extend_height=True, always_hide_cursor=True),
-            Window(FormattedTextControl(self._render_footer), height=1, always_hide_cursor=True),
-        ]
-        if self.header:
-            windows.insert(1, Window(
-                FormattedTextControl(self._render_header),
-                dont_extend_height=True, always_hide_cursor=True,
-            ))
-        layout = Layout(HSplit(windows))
-        return Application(
-            layout=layout,
-            key_bindings=kb,
-            style=_PICKER_STYLE,
-            full_screen=False,
-            mouse_support=False,
-            # 选完擦掉整个 picker，滚动区里不留下选项
-            erase_when_done=True,
+async def _history_before(state: SessionState, cp: Checkpoint) -> tuple[list, list[BinaryContent]]:
+    """从当前段或存档中截取目标前缀，并在截断前取出提问里的粘贴附件。"""
+    source = state.history
+    if cp.archive_name is not None:
+        source = await asyncio.to_thread(
+            session.load_archive, state.session_id, cp.archive_name, cp.archive_digest,
         )
-
-    async def run(self):
-        await self.app.run_async()
-        return self.result
-
-
-def _age_text(timestamp: float) -> str:
-    """
-    把时间戳转成「14 分钟前」这样的相对时间。
-    """
-    seconds = max(0, time.time() - timestamp)
-    if seconds < 60:
-        return "刚刚"
-    if seconds < 3600:
-        return f"{int(seconds // 60)} 分钟前"
-    if seconds < 86400:
-        return f"{int(seconds // 3600)} 小时前"
-    return f"{int(seconds // 86400)} 天前"
-
-
-def _changes_headline(changes) -> tuple:
-    """
-    把 FileChange 清单压成 (名称, 增行, 删行)：单个文件显示文件名，多个文件显示个数。
-    """
-    plus = sum(c.insertions for c in changes)
-    minus = sum(c.deletions for c in changes)
-    if len(changes) == 1:
-        name = os.path.basename(changes[0].path)
-    else:
-        name = f"{len(changes)} 个文件"
-    return name, plus, minus
-
-
-def _changes_fragments(changes) -> list:
-    """
-    把 FileChange 清单渲染成 picker 的描述片段：「main.py +12 -3」或「无代码改动」。
-    """
-    if not changes:
-        return [("class:desc", "无代码改动")]
-    name, plus, minus = _changes_headline(changes)
-    return [
-        ("class:desc", f"{name} "),
-        ("class:plus", f"+{plus}"),
-        ("class:minus", f" -{minus}"),
-    ]
+    index = cp.history_index
+    if not 0 <= index <= len(source):
+        raise ValueError("检查点与会话历史不一致")
+    # 工具调用也是 response，在这里截断会丢掉与它配对的工具结果。
+    if index and (source[index - 1].kind != "response" or source[index - 1].tool_calls):
+        raise ValueError("检查点位于未完成的对话中")
+    attachments = _pasted_images(source[index], cp) if index < len(source) else []
+    return source[:index], attachments
 
 
 async def cmd_rewind(state: SessionState) -> bool:
-    """
-    回退到过去的某个检查点：先选检查点，再选回退对话、回退代码，还是两者都回退。
-    """
+    """选择提问前的检查点，再确认回退代码、对话或两者。"""
     fh = state.file_history
-    if fh is None or not fh.checkpoints:
-        console.print("(暂无可回退的检查点，每条消息发出时会自动创建检查点)\n")
+    if not fh.checkpoints:
+        console.print("暂无检查点，发送普通消息时会自动创建。\n")
+        return True
+    cp = await pick_checkpoint(fh)
+    if cp is None:
+        return True
+    try:
+        plan = await asyncio.to_thread(fh.diff_stats, cp)
+    except (OSError, ValueError):
+        plan = None  # 备份不可读时仍可只退对话。
+    conversation_available = True
+    if cp.archive_name is not None:
+        # 只检查选中的存档。即使存档丢失，独立保存的文件版本仍然可用。
+        try:
+            digest = await asyncio.to_thread(session.archive_digest, state.session_id, cp.archive_name)
+            conversation_available = digest == cp.archive_digest
+        except (OSError, ValueError):
+            conversation_available = False
+    channel = await pick_channel(cp, plan, conversation_available=conversation_available)
+    if channel is None or (channel != "code" and not conversation_available):
         return True
 
-    # 检查点从新到旧排列，每条下面标注那一轮对话产生的改动量
-    cps = list(reversed(fh.checkpoints))
-    options = [
-        (i, _one_line(s.prompt), _changes_fragments(fh.turn_stats(s)))
-        for i, s in enumerate(cps)
-    ]
-    async with in_terminal():
-        picked = await _ListPicker("回退到哪条消息之前：", options).run()
-    if picked is None:
+    if channel in ("conversation", "both"):
+        try:
+            # 菜单确认期间存档可能变化，先重新校验并读取，再动工作区文件。
+            remaining, attachments = await _history_before(state, cp)
+        except (OSError, ValueError):
+            console.print("检查点与会话或存档不一致，已取消回退。仍可尝试只退代码。\n", style="yellow")
+            return True
+
+    def save_conversation():
+        session.rewrite_messages(
+            state.session_id, remaining, expected=state.history,
+            save_checkpoints=lambda: fh.drop_from(cp),
+        )
+
+    # 先恢复文件，再截断对话。提交期间不中途切换协程。
+    try:
+        if channel == "conversation":
+            save_conversation()
+        elif channel in ("code", "both") and plan is not None:
+            fh.rewind_files(cp, plan, finish=save_conversation if channel == "both" else None)
+        else:
+            return True
+    except (OSError, ValueError):
+        console.print("回退失败，请检查文件、会话是否已变化及存储权限。当前对话未截断。\n", style="yellow")
         return True
-    cp = cps[picked]
-    # 确认信息展示累计代价：从当前状态回到检查点要撤销的全部改动
-    plan = fh.diff_stats(cp)
-
-    # 确认信息作为第二级菜单的 header 由 picker 一起渲染
-    header = [
-        ("", "\n"),
-        ("class:desc", f"  │ {_one_line(cp.prompt, 100)}\n"),
-        ("class:desc", f"  │ （{_age_text(cp.timestamp)}）\n"),
-        ("", "\n"),
-    ]
-    if plan:
-        name, plus, minus = _changes_headline(plan)
-        header += [
-            ("", "代码将恢复 "),
-            ("class:plus", f"+{plus}"),
-            ("class:minus", f" -{minus}"),
-            ("", f"（{name}）\n"),
-        ]
-    else:
-        header.append(("class:desc", "代码没有改动\n"))
-    header.append(("class:desc", "⚠ 手动或经 run_command 改动的文件不受回退影响\n\n"))
-
-    channel_options = [
-        ("both", "对话和代码都回退", None),
-        ("conversation", "只回退对话", None),
-        ("code", "只回退代码", None),
-        (None, "取消", None),
-    ]
-    async with in_terminal():
-        channel = await _ListPicker("将回退到你发出这条消息之前：", channel_options, header=header).run()
-    if channel is None:
-        return True
-
-    # 先回退文件再回退对话，顺序不能反：回退对话会把这个检查点连同它之后的一起丢掉
-    if channel in ("both", "code"):
-        fh.rewind_files(cp)
-    if channel in ("both", "conversation"):
-        # 截断内存里的历史，并整体重写会话文件
-        state.history = state.history[: cp.history_index]
-        session.rewrite_messages(state.session_id, state.history)
-        # 被截掉的对话对应的检查点不再有意义，丢弃
-        fh.drop_from(cp)
-        # 把被回退的那条输入回填到输入框，用户改一改就能重发
+    if channel in ("conversation", "both"):
+        _replace_history(state, remaining)
         state.pending_input = cp.prompt
-        # token 计数和召回去重集合按剩下的历史重算，进程内的 API 调用记录清空
-        _recount_tokens(state)
-        state.last_api_calls.clear()
-        state.surfaced_memories = recall.surfaced_in(state.history)
+        state.pending_attachments = attachments
+    else:
+        state.read_file_state = ReadFileState()
         state.compact_failures = 0
-    # 无论回退哪个通道，readFileState 登记的内容和 mtime 都已过期，必须清空，否则先读后写闸门会放行基于旧内容的编辑
-    state.read_file_state = ReadFileState()
 
-    console.print(f"已回退到 {datetime.fromtimestamp(cp.timestamp):%H:%M} 的检查点\n")
+    label = {"both": "对话和代码", "conversation": "对话", "code": "代码"}[channel]
+    console.print(f"{label}已回退到所选提问之前。\n")
     return True
 
 
 async def cmd_compact(state: SessionState, args: str = "") -> bool:
-    """
-    手动压缩上下文，可以带补充指令，如 /compact 重点保留文件改动。
-    """
+    """允许用户指定本次摘要要保留的内容。"""
     try:
         await compact.run_compact(state, custom_instructions=args)
-    except Exception as e:
-        console.print(f"[red]压缩失败：{type(e).__name__}: {e}[/]\n")
+    except Exception as exc:
+        # 不把可能含有对话正文或凭据的服务端报错打印出来。
+        console.print(f"压缩失败（{type(exc).__name__}），保留原对话。\n", style="bold red")
     return True
 
 
 def cmd_status(state: SessionState) -> bool:
     console.print(f"模型：           {state.model_name}")
     console.print(f"权限模式：       {permissions.state.mode}")
+    allowed = ", ".join(sorted(permissions.state.session_allowed)) or "无"
+    plan_file = plan_mode.plan_file_path(state.session_id)
+    if permissions.state.mode == permissions.PLAN:
+        console.print(f"计划获批后恢复： {permissions.state.pre_plan_mode}")
+        allowed += "（规划期间不生效）"
+    if permissions.state.mode == permissions.PLAN or plan_file.exists():
+        console.print(f"计划文件：       {plan_file}", markup=False)
+    console.print(f"本会话放行工具： {allowed}", markup=False)
+    console.print(f"会话 ID：        {state.session_id}", markup=False)
     console.print(f"历史消息条数：    {len(state.history)}")
+    checkpoints = state.file_history.checkpoints
+    archived = sum(cp.archive_name is not None for cp in checkpoints)
+    console.print(f"回退检查点：      {len(checkpoints)}（当前 {len(checkpoints) - archived}，压缩前 {archived}）")
     used = compact.context_tokens(state.history)
     threshold = compact.compact_threshold()
     if used:
-        console.print(f"当前上下文占用（估算）：{used:,} / {threshold:,} tokens（{used * 100 // threshold}%）")
+        console.print(f"当前上下文估算：  {used:,} / {threshold:,} tokens（自动压缩阈值的 {used * 100 // threshold}%）")
     else:
-        console.print(f"当前上下文占用（估算）：暂无数据（自动压缩阈值 {threshold:,} tokens）")
+        console.print(f"当前上下文估算：  暂无数据（自动压缩阈值 {threshold:,} tokens）")
+    if state.compact_failures >= compact.MAX_COMPACT_FAILURES:
+        console.print("自动压缩已暂停，可用 /compact 手动重试。", style="yellow")
+    tasks = state.tasks_store.list()
+    if tasks:
+        completed = sum(t.status == "completed" for t in tasks)
+        console.print(f"任务进度：       {completed}/{len(tasks)} 已完成")
     console.print(f"累计输入 tokens：{state.input_tokens}")
     console.print(f"累计输出 tokens：{state.output_tokens}\n")
     return True
 
 
+def cmd_jobs(state: SessionState) -> bool:
+    """列出本会话的后台命令、子 Agent 和监控，保留已结束任务的日志位置。"""
+    jobs = [job for job in state.job_registry.list() if job.background]
+    if not jobs:
+        console.print("本会话还没有后台任务。\n")
+    for job in jobs:
+        command = " ".join(job.description.splitlines())
+        code = f"（exit code {job.returncode}）" if job.returncode is not None else ""
+        console.print(f"  {job.id} [{job.status}] {job.kind}  {command}{code}", markup=False)
+        console.print(f"    日志：{job.log_path}\n", markup=False)
+    return True
+
+
+def cmd_agents(state: SessionState) -> bool:
+    """打印当前进程已注册的类型，不请求模型。"""
+    for item in subagents.list_agent_types():
+        source = "内置" if item.source == "built-in" else item.source
+        limit = f" · 最多 {item.max_turns} 次模型请求" if item.max_turns else ""
+        console.print(f"  {item.name}（{source}）{limit}", style="bold", markup=False)
+        console.print(f"    {item.description}", markup=False)
+        console.print(f"    工具：{', '.join(item.tool_names)}\n", markup=False)
+    console.print(f"  fork（继承主对话） · 最多 {fork.FORK_MAX_TURNS} 次模型请求", style="bold")
+    console.print("    用 /subtask 或 run_agent 派出，仅报告结果。文件、命令和 MCP 仍需经过权限检查。\n")
+    return True
+
+
 def cmd_mcp(state: SessionState) -> bool:
-    """
-    显示所有已配置 MCP server 的连接状态和工具清单。
-    """
+    """读取进程内的连接记录，不重新连接或请求模型。"""
     if not mcp_servers.RECORDS:
-        console.print(f"未配置任何 MCP server。可在项目根目录的 .mcp.json 或 {mcp_servers.USER_CONFIG} 中添加。\n")
-        return True
+        console.print(
+            f"未配置 MCP 服务。请在项目 .mcp.json 或 {mcp_servers.USER_CONFIG} 中添加。\n",
+            markup=False,
+        )
     for record in mcp_servers.RECORDS:
-        console.print(f"[bold]{record.server.id}[/]  [dim]{escape(record.transport)}[/]")
+        console.print(f"{record.name}  {record.transport}", style="bold", markup=False)
         if record.status == "connected":
-            console.print(f"  [green]已连接[/]，{len(record.tool_names)} 个工具")
+            console.print(f"  已连接，{len(record.tool_names)} 个工具", style="green")
             for name in record.tool_names:
-                console.print(f"    - {name}")
+                console.print(f"    - {name}", markup=False)
+        elif record.status == "failed":
+            console.print(f"  连接失败：{record.error}", style="red", markup=False)
         else:
-            console.print(f"  [red]连接失败[/]：{escape(record.error)}")
+            label = {"pending": "连接中", "closed": "已断开", "skipped": "已跳过"}
+            console.print(f"  {label[record.status]} {record.error}", style="yellow", markup=False)
         console.print()
     return True
 
 
 def cmd_memory(state: SessionState) -> bool:
-    """
-    显示记忆目录、所有记忆文件和 MEMORY.md 索引。
-    """
-    console.print(f"记忆目录：{store.memory_dir()}\n")
+    """查看当前项目的记忆清单和索引，不请求模型。"""
+    console.print(f"记忆目录：{store.memory_dir()}\n", markup=False)
     headers = store.scan_memory_files()
     if not headers:
-        console.print("(还没有任何记忆，记忆会随对话逐渐积累)\n")
-        return True
-    for h in headers:
-        age = store.age_text(store.age_days(h.mtime))
-        console.print(escape(f"  [{h.type or '?'}] {h.filename}（{age}）"))
-        console.print(f"      [dim]{escape(h.description)}[/]")
-    console.print()
+        console.print("还没有任何记忆。\n")
+    for header in headers:
+        age = store.age_text(store.age_days(header.mtime))
+        console.print(f"  [{header.type or '?'}] {header.filename}（{age}）", markup=False)
+        console.print(f"      {header.description}", style="dim", markup=False)
     index = store.read_index()
     if index:
-        console.print("MEMORY.md 索引：")
+        console.print("\nMEMORY.md 索引")
         console.print(Padding(Markdown(index), (0, 0, 0, 2)))
-        console.print()
+    console.print()
     return True
 
 
 async def cmd_dream(state: SessionState) -> bool:
-    """
-    手动触发记忆合并整理，跳过自动闸门，方便立刻看到效果。
-    """
-    console.print("开始整理记忆，可能需要一会儿...\n")
+    """手动整理跳过时间和会话数门槛，等待后台 Agent 返回结果。"""
+    if permissions.state.mode == permissions.PLAN:
+        console.print("plan 模式下暂停写入长期记忆，退出规划后可再运行 /dream。")
+        return True
+    console.print("开始整理记忆…")
     try:
         await background.dream(list(state.history), force=True, session_id=state.session_id)
-    except Exception as e:
-        console.print(f"[red]整理失败：{type(e).__name__}: {e}[/]\n")
+    except Exception as exc:
+        console.print(f"整理失败（{type(exc).__name__}）。", style="bold red")
     console.print()
     return True
 
@@ -714,14 +636,17 @@ def cmd_api_detail(state: SessionState) -> bool:
         console.print("(还没有任何模型调用记录，先发一条消息再来看)\n")
         return True
 
-    console.print(f"最近一轮共发起 {len(state.last_api_calls)} 次 model API 调用\n")
+    console.print(f"最近完成的一轮有 {len(state.last_api_calls)} 个模型请求（重试合并显示）\n")
 
     for i, call in enumerate(state.last_api_calls, 1):
         console.print(f"[bold]Call #{i}[/]")
         console.print(f"  Request:")
         console.print(f"    model:        {call.model}")
+        console.print(f"    attempts:     {call.attempts} 次（含首次）")
         console.print(f"    messages:     {call.messages_count} 条")
-        if call.last_part is not None:
+        if call.last_is_meta:
+            console.print(f"    last_message: [dim]◇ system[/]\n  {_truncate(call.last_part.content)}")
+        elif call.last_part is not None:
             preview = _format_part_line(call.last_part)
             if preview:
                 console.print(f"    last_message: {preview}")
@@ -734,82 +659,58 @@ def cmd_api_detail(state: SessionState) -> bool:
     return True
 
 
-def cmd_agents(state: SessionState) -> bool:
-    """
-    列出 run_agent 可用的 agent 类型。
-    """
-    for atype in subagents.list_agent_types():
-        source = "内置" if atype.source == "built-in" else f"自定义：{atype.source}"
-        console.print(f"  [bold]{atype.name}[/] [bright_black]({source})[/]")
-        console.print(f"      {escape(atype.description)}")
-        console.print(f"      [bright_black]工具：{', '.join(atype.tool_names)}[/]")
-    console.print()
-    return True
-
-
-def cmd_jobs(state: SessionState) -> bool:
-    """
-    列出本会话的后台 job 及其状态。
-    """
-    jobs = [job for job in state.job_registry.list() if job.background]
-    if not jobs:
-        console.print("(本会话还没有后台 job)\n")
-        return True
-    for job in jobs:
-        console.print(f"  {job.id} {escape(f'[{job.status}]')} {escape(job.description)}")
-        console.print(f"      日志：{job.log_path}")
-    console.print()
-    return True
-
-
 async def cmd_btw(state: SessionState, args: str = "") -> bool:
-    """
-    临时提问：fork 一份主对话的上下文来回答，回答不写回主对话。主 agent 正在运行时也能用。
-    """
+    """在主任务执行中也能追问。只显示临时回答，不调用主循环的 apply_result。"""
     question = args.strip()
     if not question:
         console.print("用法：/btw <问题>\n")
         return True
-    # 主 agent 正在运行就从 run 里取此刻的历史，空闲时取会话历史
-    messages = state.live_run.all_messages() if state.live_run else state.history
-    if not messages or cache_safe_params.request_parameters is None:
-        console.print("还没有可以 fork 的对话，先正常发一条消息吧\n")
+    run = state.live_run
+    if run is not None:
+        messages = run.all_messages()
+        saved = run.ctx.deps.user_deps.cache_safe_params
+    else:
+        messages = state.history
+        saved = state.cache_safe_params
+    if not messages or saved is None:
+        console.print("当前会话还没有可复用的模型请求，请先正常发一条消息。\n")
         return True
-    answer = await btw.ask_side_question(question, messages, state.btw_exchanges)
-    console.print("[magenta]✦ btw[/]")
-    console.print(Padding(Markdown(answer), (0, 0, 0, 2)))
-    console.print()
+    exchanges = state.btw_exchanges
+    answer = await btw.ask_side_question(question, messages, exchanges, saved)
+    if exchanges is state.btw_exchanges:
+        console.print("[magenta]✦ btw[/]")
+        console.print(Padding(Markdown(answer), (0, 0, 0, 2)))
+        console.print()
     return True
 
 
 async def cmd_subtask(state: SessionState, args: str = "") -> bool:
-    """
-    手动派一个 fork：带着当前完整的对话上下文去后台执行任务，报告随完成通知回到主对话。
-    """
+    """在当前对话的副本上启动后台任务。完成后由后台通知机制回传报告。"""
     task = args.strip()
     if not task:
         console.print("用法：/subtask <任务>\n")
         return True
-    if not state.history or cache_safe_params.request_parameters is None:
-        console.print("还没有可以 fork 的对话，先正常发一条消息吧\n")
+    if not state.history or state.cache_safe_params is None:
+        console.print("当前会话还没有可复用的模型请求，请先正常发一条消息。\n")
         return True
-    job = await fork.spawn_fork(agent, state.history, task, _one_line(task, 30), state.agent_deps())
-    console.print(f"[cyan]⑂[/] 已 fork 出 {job.id}，在后台执行：{escape(task)}\n")
+    description = " ".join(task.split())[:30]
+    job = await fork.spawn_fork(agent, state.history, task, description, state.agent_deps())
+    console.print(f"已 fork 出 {job.id}，在后台执行：{task}\n", markup=False)
     return True
 
 
 COMMANDS = {
     "new": Command("new", "开启新会话", cmd_new),
     "resume": Command("resume", "恢复历史会话", cmd_resume),
-    "rewind": Command("rewind", "回退到之前的检查点", cmd_rewind),
-    "compact": Command("compact", "压缩上下文（可带补充指令）", cmd_compact, takes_args=True),
+    "rewind": Command("rewind", "选择提问（含压缩前），回退对话、代码或两者", cmd_rewind),
+    "compact": Command("compact", "压缩上下文并保留回退点，可附加保留重点", cmd_compact, takes_args=True),
+    "btw": Command("btw", "临时提问，不打断主任务，不写回主对话", cmd_btw, takes_args=True),
+    "subtask": Command("subtask", "派出继承当前上下文的后台 fork", cmd_subtask, takes_args=True),
     "status": Command("status", "显示当前会话状态", cmd_status),
-    "btw": Command("btw", "临时提问，不打断主对话", cmd_btw, takes_args=True),
-    "subtask": Command("subtask", "fork 一个带完整上下文的分身去后台执行任务", cmd_subtask, takes_args=True),
-    "jobs": Command("jobs", "查看后台 job 列表", cmd_jobs),
-    "agents": Command("agents", "查看可用的 sub agent 类型", cmd_agents),
-    "mcp": Command("mcp", "查看 MCP server 状态和工具", cmd_mcp),
-    "memory": Command("memory", "查看长期记忆", cmd_memory),
+    "jobs": Command("jobs", "查看后台命令、子 Agent 和 monitor 的状态及日志路径", cmd_jobs),
+    "agents": Command("agents", "查看子 Agent 类型、来源和可用工具", cmd_agents),
+    "mcp": Command("mcp", "查看 MCP 服务状态和工具", cmd_mcp),
+    "memory": Command("memory", "查看当前项目的长期记忆", cmd_memory),
     "dream": Command("dream", "立即整理合并长期记忆", cmd_dream),
     "api-detail": Command("api-detail", "显示最近一轮 model API 调用详情", cmd_api_detail),
     "help": Command("help", "显示可用命令", cmd_help),

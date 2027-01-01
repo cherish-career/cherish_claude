@@ -1,8 +1,4 @@
-"""
-Task 工具：task_create / task_list / task_get / task_update，四个都通过 ctx.deps.tasks_store 操作底层的文件式 TasksStore。
-
-模型用它们把多步任务拆成 pending task、把正在做的那条切到 in_progress、做完切 completed。
-"""
+"""提供给模型的任务工具。任务只属于当前会话。"""
 from dataclasses import asdict
 from typing import Literal
 
@@ -11,11 +7,8 @@ from pydantic_ai.exceptions import ModelRetry
 
 from ..deps import AgentDeps
 
-# 工具层接受 4 个状态字面量：前 3 个会真落盘，'deleted' 是个伪状态信号，命中后走 store.delete() 直接删文件
-TaskUpdateStatus = Literal["pending", "in_progress", "completed", "deleted"]
 
-# task_list 只回这几个字段，够用来挑下一条 task；不带 description 防止每次列表都把长文本灌回 prompt 反复刷屏
-_SUMMARY_FIELDS = ("id", "subject", "status", "blocked_by")
+TaskUpdateStatus = Literal["pending", "in_progress", "completed", "deleted"]
 
 
 def task_create(
@@ -24,40 +17,33 @@ def task_create(
     description: str,
     active_form: str | None = None,
 ) -> dict:
-    """
-    在 task 列表里建一条结构化 task。遇到 3 步以上的复杂任务、用户列了一串待办、或者你想跟踪进度向用户体现严谨时，主动用它建 task；只有 1 步的小事或纯聊天就不要建 task，建了反而碍事。
-
-    新建的 task 默认 status='pending'。开始做某条之前用 task_update 切到 'in_progress'，做完立刻切 'completed'。
+    """创建一个待办任务，返回编号和标题。一个步骤建一条，避免重复创建。
 
     Args:
-        subject: 简短的祈使句标题（如 "修复登录 bug"）
-        description: 这条 task 到底要做什么
-        active_form: 切到 in_progress 时显示在状态行里的进行时短语（如 "正在修复登录 bug"）；不传就显示 subject
+        subject: 简短的任务标题，例如“编写登录测试”。
+        description: 目标和完成条件。
+        active_form: 进行中显示的短语，例如“正在编写登录测试”。
     """
-    store = ctx.deps.tasks_store
-    task_id = store.create(subject=subject, description=description, active_form=active_form)
+    try:
+        task_id = ctx.deps.tasks_store.create(subject, description, active_form)
+    except ValueError as exc:
+        raise ModelRetry(str(exc)) from exc
     return {"id": task_id, "subject": subject}
 
 
 def task_list(ctx: RunContext[AgentDeps]) -> list[dict]:
-    """
-    列出所有 task 的精简摘要。用来看还有什么待办、谁在进行中、谁已经完成——通常做完一条 task 后调一次，看下一条做哪个。
-
-    优先按 id 从小到大做，前面的 task 往往为后面的搭好上下文。
-    """
-    return [{k: asdict(t)[k] for k in _SUMMARY_FIELDS} for t in ctx.deps.tasks_store.list()]
+    """按编号列出当前会话的任务摘要。查看完整描述请用 task_get。"""
+    return [
+        {"id": t.id, "subject": t.subject, "status": t.status, "blocked_by": list(t.blocked_by)}
+        for t in ctx.deps.tasks_store.list()
+    ]
 
 
 def task_get(ctx: RunContext[AgentDeps], task_id: str) -> dict:
-    """
-    取回单条 task 的完整内容：subject / description / status / blocks / blocked_by。开始做一条 task 之前调一次拿完整描述，或者用来理清依赖关系。
-
-    Args:
-        task_id: 要查询的 task id
-    """
+    """用任务编号查询完整内容，包括描述、进度和依赖关系。"""
     task = ctx.deps.tasks_store.get(task_id)
     if task is None:
-        raise ModelRetry(f"task #{task_id} 不存在，可以先 task_list 看看现在有哪些 task")
+        raise ModelRetry(f"任务 #{task_id} 不存在，请先用 task_list 查看当前任务")
     return asdict(task)
 
 
@@ -71,34 +57,19 @@ def task_update(
     add_blocks: list[str] | None = None,
     add_blocked_by: list[str] | None = None,
 ) -> dict:
-    """
-    更新已有 task 的字段。最常见的用法是开工前切 status='in_progress'、做完立刻切 'completed'——做完了不要让 task 一直挂在 in_progress。
-
-    传 status='deleted' 会直接把这条 task 删掉（JSON 文件被删，不会留下 status='deleted' 的记录）。用于一开始建错了、或者后来不再需要的 task。
-
-    实现没做完、测试还在挂、或者遇到没解决的错误，不要切 'completed'，让它继续挂在 'in_progress'，并把卡住的问题告诉用户。
+    """更新任务，省略的字段保持原值。遇到阻碍时保留 in_progress 并说明原因。
 
     Args:
-        task_id: 要更新的 task id
-        status: 'pending' / 'in_progress' / 'completed' / 'deleted'；'deleted' 会触发删除而不会被存进去
-        subject: 新标题；不需要改就别传
-        description: 新描述
-        active_form: 新的进行时短语
-        add_blocks: 哪些 task 阻塞在这条上（追加，不覆盖）
-        add_blocked_by: 这条要等哪些 task 先做完（追加，不覆盖）
+        task_id: task_create 返回的字符串编号。
+        status: 待办 pending，开工 in_progress，完成 completed，删除记录 deleted。
+        subject: 新标题。
+        description: 新描述。
+        active_form: 进行中显示的短语。
+        add_blocks: 追加需要等待本任务的任务编号。
+        add_blocked_by: 追加本任务需要等待的任务编号。
     """
     store = ctx.deps.tasks_store
-    task = store.get(task_id)
-    if task is None:
-        raise ModelRetry(f"task #{task_id} 不存在，可以先 task_list 看看现在有哪些 task")
-
-    # 'deleted' 是个伪状态信号，命中后直接删除文件，下面其他字段的改动都没意义
-    if status == "deleted":
-        store.delete(task_id)
-        return {"success": True, "task_id": task_id, "deleted": True}
-
-    # 收集本次真正要改的字段（None 表示「不传 = 不改」），再交给 store.update 落盘
-    candidates = {
+    fields = {
         "status": status,
         "subject": subject,
         "description": description,
@@ -106,15 +77,16 @@ def task_update(
         "add_blocks": add_blocks,
         "add_blocked_by": add_blocked_by,
     }
-    fields = {k: v for k, v in candidates.items() if v is not None}
-
+    fields = {key: value for key, value in fields.items() if value is not None}
     if not fields:
-        raise ModelRetry("task_update 没传任何要改的字段，至少要传 status / subject / description / active_form / add_blocks / add_blocked_by 中的一个")
-
-    updated = store.update(task_id, **fields)
-    return {
-        "success": True,
-        "task_id": task_id,
-        "updated_fields": list(fields.keys()),
-        "task": asdict(updated),
-    }
+        raise ModelRetry("task_update 至少需要提供一个要改的字段，例如 status")
+    try:
+        if status == "deleted":
+            store.delete(task_id)
+            return {"success": True, "task_id": task_id, "deleted": True}
+        updated = store.update(task_id, **fields)
+    except KeyError as exc:
+        raise ModelRetry(f"任务 #{task_id} 不存在，请先用 task_list 查看当前任务") from exc
+    except ValueError as exc:
+        raise ModelRetry(str(exc)) from exc
+    return {"success": True, "task_id": task_id, "updated_fields": list(fields), "task": asdict(updated)}

@@ -1,144 +1,264 @@
-"""
-会话持久化：把对话历史写成 jsonl 文件，支持扫描和恢复历史会话。
-"""
+"""按工作目录保存会话。每个会话一个 JSONL 文件，每行一条完整的模型消息。"""
 import json
+import os
 import re
 import shutil
-import uuid
+import stat
+from collections.abc import Callable
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from uuid import uuid4
 
-from pydantic_ai.messages import ModelMessagesTypeAdapter
-from pydantic_core import to_jsonable_python
+from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelResponse, ToolCallPart
 
-# 所有会话记录的根目录
-STORAGE_ROOT = Path.home() / ".cherish-code" / "projects"
+import images
+
+STORAGE_ROOT = Path.home() / ".my-claude-code" / "projects"
 
 
 def sanitize_path(path: str) -> str:
-    """
-    把项目绝对路径转码成合法的目录名：非字母数字字符一律换成 -
-    """
-    return re.sub(r"[^a-zA-Z0-9]", "-", path)
+    """保留可读的项目名，用完整路径的摘要区分同名项目和特殊字符。"""
+    name = re.sub(r"[^\w.-]", "-", Path(path).name)[:60] or "root"
+    digest = sha256(os.path.normcase(path).encode("utf-8")).hexdigest()[:16]
+    return f"{name}-{digest}"
 
 
 def project_dir() -> Path:
-    """
-    当前项目（工作目录）对应的会话存储目录。
-    """
     return STORAGE_ROOT / sanitize_path(str(Path.cwd()))
 
 
 def new_session_id() -> str:
-    return str(uuid.uuid4())
+    return str(uuid4())
+
+
+def is_synthetic_response(message: ModelResponse) -> bool:
+    """压缩恢复和 @ 引用会在本地生成消息，不应计入模型回复次数。"""
+    if (message.metadata or {}).get("is_meta"):
+        return True
+    return bool(message.parts) and all(
+        isinstance(part, ToolCallPart) and part.tool_name == "read_file"
+        and part.tool_call_id.startswith("mention_") for part in message.parts
+    )
 
 
 def session_file(session_id: str) -> Path:
     return project_dir() / f"{session_id}.jsonl"
 
 
-def append_messages(session_id: str, messages) -> None:
-    """
-    把本轮新增的消息追加到会话文件末尾，一行一条。
-    """
-    _append_jsonl(session_file(session_id), messages)
+def _serialize(messages: list[ModelMessage]) -> str:
+    records = ModelMessagesTypeAdapter.dump_python(messages, mode="json")
+    return "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records)
 
 
-def subagent_file(session_id: str, job_id: str) -> Path:
-    """
-    某个 sub agent 的对话记录文件，放在以主会话 ID 命名的目录下的 subagents/ 里。
-    """
-    return project_dir() / session_id / "subagents" / f"agent-{job_id}.jsonl"
+def _append_jsonl(path: Path, messages: list[ModelMessage]) -> None:
+    """先将本轮消息全部序列化，再一次追加，保留工具参数、返回值和用量。"""
+    if not messages:
+        return
+    lines = _serialize(messages)
 
-
-def append_subagent_messages(session_id: str, job_id: str, messages) -> None:
-    _append_jsonl(subagent_file(session_id, job_id), messages)
-
-
-def write_subagent_meta(session_id: str, job_id: str, meta: dict) -> None:
-    """
-    把 sub agent 的类型和任务描述存进对话记录旁边的 .meta.json，光看对话记录看不出它是哪种 agent。
-    """
-    path = subagent_file(session_id, job_id).with_suffix(".meta.json")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    with path.open("a", encoding="utf-8") as f:
+        f.write(lines)
 
 
-def _append_jsonl(path: Path, messages) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        for msg in messages:
-            f.write(json.dumps(to_jsonable_python(msg), ensure_ascii=False) + "\n")
+def atomic_write(path: Path, data: bytes) -> None:
+    """写完同目录的临时文件再替换，写入失败时保留原文件。"""
+    temp = NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with temp:
+            temp.write(data)
+        if path.is_file():
+            shutil.copymode(path, temp.name)
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
 
 
-def rewrite_messages(session_id: str, messages) -> None:
-    """
-    用内存里的对话历史整体重写会话文件，/rewind 截断对话后用它落盘。
-    全量重写以内存为准，不依赖磁盘行数和内存条目一一对应。
-    """
+def rewrite_messages(
+    session_id: str, messages: list[ModelMessage], *, expected: list[ModelMessage] | None = None,
+    save_checkpoints: Callable[[], object] | None = None,
+) -> None:
+    """回退和压缩共用这一提交顺序。检查点写入失败时恢复原始 JSONL。"""
     path = session_file(session_id)
+    previous = path.read_bytes() if path.exists() else None
+    if expected is not None and previous is not None:
+        # 另一终端可能已回退到第一轮之前，此时空文件也代表一次有效修改。
+        current = _parse_history(previous) if previous else []
+        if _serialize(current) != _serialize(expected):
+            raise ValueError("会话文件已被外部修改")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        for msg in messages:
-            f.write(json.dumps(to_jsonable_python(msg), ensure_ascii=False) + "\n")
+    data = _serialize(messages).encode("utf-8")
+    atomic_write(path, data)
+    if save_checkpoints is not None:
+        try:
+            save_checkpoints()
+        except (OSError, ValueError):
+            # 写入后若已有其他终端续写，不用旧数据覆盖它。
+            if path.read_bytes() == data:
+                if previous is None:
+                    path.unlink()
+                else:
+                    atomic_write(path, previous)
+            raise
 
 
-def archive_session(session_id: str) -> Path:
-    """
-    压缩重写会话文件之前先存档：把当前会话文件拷贝进 compact-history/ 子目录，返回存档路径。
-    存档保留了压缩前的完整对话记录，摘要不够用时模型可以回头读它。
-    放子目录是为了避开 list_sessions() 的 *.jsonl 扫描，存档不会出现在 /resume 列表里。
-    """
-    archive_dir = project_dir() / "compact-history"
-    archive_dir.mkdir(parents=True, exist_ok=True)
-    path = archive_dir / f"{session_id}-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
-    shutil.copy2(session_file(session_id), path)
-    return path
+def validate_archive_name(session_id: str, name: str) -> None:
+    """检查点只允许引用本会话生成的存档文件名。"""
+    pattern = rf"{re.escape(session_id)}-[0-9]{{8}}-[0-9]{{6}}-[0-9a-f]{{12}}\.jsonl"
+    if not isinstance(name, str) or Path(name).name != name or not re.fullmatch(pattern, name):
+        raise ValueError("无效的压缩存档名")
 
 
-def load_history(session_id: str) -> list:
-    """
-    读取整个会话文件，把每行 JSON 还原成 SDK 的消息对象列表。
-    从 JSON 文本直接解析，不要先 json.loads：只有走 JSON 这条路，工具返回里的图片才能还原成图片而不是普通字典。
-    """
-    lines = session_file(session_id).read_text(encoding="utf-8").splitlines()
-    return ModelMessagesTypeAdapter.validate_json("[" + ",".join(lines) + "]")
+def _archive_dir() -> Path:
+    project = project_dir()
+    directory = project / "compact-history"
+    if directory.resolve() != project.parent.resolve() / project.name / "compact-history":
+        raise OSError("压缩存档目录已重定向")
+    return directory
+
+
+def archive_session(session_id: str, messages: list[ModelMessage] | None = None) -> Path:
+    """先保留当前完整 JSONL。存档在子目录内，不参与 /resume 和记忆整理计数。"""
+    path = session_file(session_id)
+    if messages is None or path.is_file():
+        data = path.read_bytes()
+        if messages is not None and _serialize(_parse_history(data)) != _serialize(messages):
+            raise ValueError("会话文件已被外部修改")
+    else:
+        # 首次落盘失败时，仍可从内存中的完整历史生成存档。
+        data = _serialize(messages).encode("utf-8")
+    directory = _archive_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    name = f"{session_id}-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:12]}.jsonl"
+    validate_archive_name(session_id, name)
+    archive = directory / name
+    atomic_write(archive, data)
+    return archive
+
+
+def _archive_bytes(session_id: str, name: str) -> bytes:
+    validate_archive_name(session_id, name)
+    path = _archive_dir() / name
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or path.resolve() != path.parent.resolve() / name:
+        raise ValueError("压缩存档路径已变化")
+    return path.read_bytes()
+
+
+def archive_digest(session_id: str, name: str) -> str:
+    return sha256(_archive_bytes(session_id, name)).hexdigest()
+
+
+def load_archive(session_id: str, name: str, digest: str) -> list[ModelMessage]:
+    """确认回退后，校验与解析使用同一份数据，避免读入被替换的对话。"""
+    data = _archive_bytes(session_id, name)
+    if sha256(data).hexdigest() != digest:
+        raise ValueError("压缩存档校验失败")
+    return _parse_history(data)
+
+
+def load_history(session_id: str) -> list[ModelMessage]:
+    """还原可直接传给 agent.iter 的完整请求和响应，包括历史图片。"""
+    return _parse_history(session_file(session_id).read_bytes())
+
+
+def _parse_history(data: bytes) -> list[ModelMessage]:
+    # 由 SDK 直接解析 JSON，恢复用户和工具里的图片。正文里的 Unicode 行分隔符不拆行。
+    records = b",".join(line for line in data.split(b"\n") if line.strip())
+    history = ModelMessagesTypeAdapter.validate_json(b"[" + records + b"]")
+    if not history or history[0].kind != "request" or history[-1].kind != "response":
+        raise ValueError("会话为空或消息不完整")
+    return history
+
+
+def prompt_title(message: ModelMessage) -> str | None:
+    """会话列表和压缩共用同一种图文标题，跳过系统提醒和工具输出。"""
+    if (message.metadata or {}).get("is_meta"):
+        return None
+    reminder_prefixes = ("<system-reminder>", "<task-notification>", "<monitor-event>")
+    for part in message.parts:
+        if part.part_kind == "user-prompt":
+            content = str(images.describe(part.content))
+            if not content.startswith(reminder_prefixes):
+                return content
+    return None
 
 
 def first_prompt(path: Path) -> str:
-    """
-    从文件开头找到首条真正的用户输入，作为这个会话的摘要。
-    召回的记忆、@ 引用、job 通知可能排在它前面，所以要跳过 system-reminder / task-notification / monitor-event 内容，必要时多读几行。
-    """
-    with open(path, encoding="utf-8") as f:
-        for _ in range(20):
+    """兼容提醒排在提问前的历史。列表只读文件开头，选中后再加载全文。"""
+    with path.open("rb") as f:
+        for i in range(20):
             line = f.readline()
             if not line:
+                if i == 0:
+                    raise ValueError("会话为空")
                 break
-            msg = json.loads(line)
-            for part in msg.get("parts", []):
-                if part.get("part_kind") != "user-prompt":
-                    continue
-                content = str(part.get("content", ""))
-                if content.startswith(("<system-reminder>", "<task-notification>", "<monitor-event>")):
-                    continue
-                return content
-    return "(空会话)"
+            message, = ModelMessagesTypeAdapter.validate_json(b"[" + line + b"]")
+            title = (message.metadata or {}).get("compact_title")
+            if isinstance(title, str):
+                return f"[已压缩] {title}"
+            prompt = prompt_title(message)
+            if prompt is not None:
+                return prompt
+    return "(无提问摘要)"
 
 
-def list_sessions() -> list:
-    """
-    扫描当前项目的所有会话文件，按修改时间从新到旧返回
-    (session_id, 修改时间, 首条用户输入) 列表。
-    """
-    if not project_dir().exists():
-        return []
-    files = sorted(
-        project_dir().glob("*.jsonl"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    return [
-        (p.stem, datetime.fromtimestamp(p.stat().st_mtime), first_prompt(p))
-        for p in files
-    ]
+def list_sessions() -> list[tuple[str, datetime, str]]:
+    """列出当前项目的会话，最近使用的排在前面。"""
+    sessions = []
+    for path in project_dir().glob("*.jsonl"):
+        try:
+            modified = datetime.fromtimestamp(path.stat().st_mtime)
+            prompt = first_prompt(path)
+        except (OSError, ValueError):
+            # 空文件、无权限或损坏的首行不影响其他会话。
+            continue
+        sessions.append((path.stem, modified, prompt))
+    return sorted(sessions, key=lambda item: item[1], reverse=True)
+
+
+def append_messages(session_id: str, messages: list[ModelMessage]) -> None:
+    """主会话写入项目目录下的 JSONL，供 /resume 选择。"""
+    _append_jsonl(session_file(session_id), messages)
+
+
+def _subagent_path(session_id: str, job_id: str, suffix: str) -> Path:
+    for identifier in (session_id, job_id):
+        if not isinstance(identifier, str) or not re.fullmatch(r"[\w-]+", identifier):
+            raise ValueError("会话编号和任务编号必须是单个路径名")
+        if hasattr(os.path, "isreserved") and os.path.isreserved(identifier):
+            raise ValueError("会话编号和任务编号不能使用系统保留名")
+
+    project = project_dir()
+    folder = project / session_id / "subagents"
+    if folder.resolve() != project.parent.resolve() / project.name / session_id / "subagents":
+        raise OSError("子 Agent 记录目录已重定向")
+
+    path = folder / f"agent-{job_id}{suffix}"
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError("子 Agent 记录文件必须是未链接的普通文件")
+    return path
+
+
+def subagent_file(session_id: str, job_id: str) -> Path:
+    """子 Agent 的对话位于主会话的子目录中，不参与 /resume 列表。"""
+    return _subagent_path(session_id, job_id, ".jsonl")
+
+
+def append_subagent_messages(session_id: str, job_id: str, messages: list[ModelMessage]) -> None:
+    """逐步追加子 Agent 本次新增的消息，保留中途终止前的进度。"""
+    if messages:
+        _append_jsonl(subagent_file(session_id, job_id), messages)
+
+
+def write_subagent_meta(session_id: str, job_id: str, meta: dict) -> None:
+    """在对话记录旁保存子 Agent 类型和本次任务描述。"""
+    path = _subagent_path(session_id, job_id, ".meta.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(path, json.dumps(meta, ensure_ascii=False).encode("utf-8"))

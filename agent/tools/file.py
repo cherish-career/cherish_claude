@@ -1,215 +1,193 @@
-"""
-文件相关工具：read_file / edit_file / write_file，以及共享的 read_and_register 辅助函数。
-
-read_file 读完会把文件登记进会话的 readFileState；edit_file 和 write_file 改文件前先查登记，
-没读过、或读完又被改过都不放行，从根上防住「凭幻觉乱改」和「覆盖掉别人的改动」。
-
-readFileState 通过 RunContext 作为依赖注入，每个会话各有一份互不干扰的状态。
-"""
-import os
+"""文件读写与编辑共用会话中的读取记录和文件版本校验。"""
+import re
+from codecs import BOM_UTF8
+from contextlib import nullcontext
+from pathlib import Path
 
 from pydantic_ai import BinaryContent, RunContext
 from pydantic_ai.exceptions import ModelRetry
 
 import images
-from cherish_code.config import is_private_file
-
+from background_jobs import JobRegistry, decode_log
 from ..deps import AgentDeps
-from ..file_state import ReadFileState
+from ..file_state import ReadFileState, read_versioned, save_versioned
 
-# 不指定 limit 时最多读多少行，超出的截断并提示模型用 offset 续读
+
 DEFAULT_MAX_LINES = 2000
 
 
 def _with_line_numbers(content: str, start_line: int = 1) -> str:
-    """
-    给每行加上行号前缀，格式类似 cat -n：行号右对齐 + 一个制表符 + 原行内容。
-    模型按行号定位代码，给 edit_file 的 old_string 才能对得准。
-    start_line 是首行的行号；分段读取时它等于 offset，行号才能和文件对得上。
-    """
+    """只给返回给模型的文本加行号，保留文件原文用于精确替换。"""
     lines = content.splitlines()
     if not lines:
         return "(空文件)"
-    # 按本段最大行号算对齐宽度（分段读取时行号从 start_line 起，不一定从 1 开始）
     width = len(str(start_line + len(lines) - 1))
     return "\n".join(f"{i:>{width}}\t{line}" for i, line in enumerate(lines, start_line))
 
 
-def read_and_register(state: ReadFileState, path: str, offset: int = 1, limit: int | None = None) -> str:
-    """
-    读取文件、按 offset/limit 切片、登记进 readFileState，返回带行号的内容。
-    read_file 工具和 @ 引用注入都调用它，所以经 @ 引入的文件和模型自己读的文件，在 readFileState 里长得一模一样。
-    """
-    if is_private_file(path):
-        raise PermissionError("禁止读取本地密钥和凭据文件")
-    # 1. 读取文件全文
-    with open(path, "r", encoding="utf-8") as f:
-        content = f.read()
-
-    # 2. 按 offset/limit 切片：不指定 limit 时最多取 DEFAULT_MAX_LINES 行
-    all_lines = content.splitlines()
-    total = len(all_lines)
-    start = offset - 1
-    if start >= total and total > 0:
-        return f"警告：文件只有 {total} 行，但 offset 是 {offset}，没有内容可读"
-    end = start + limit if limit is not None else start + DEFAULT_MAX_LINES
-    selected = all_lines[start:end]
-    selected_content = "\n".join(selected)
-    truncated = limit is None and end < total
-
-    # 3. 登记进会话的 readFileState：存切片后的原始内容（不带行号）和此刻的 mtime
-    state.record(path, selected_content, offset=offset, limit=limit)
-
-    # 4. 返回给模型的是带行号的版本；如果被截断，末尾附提示
-    result = _with_line_numbers(selected_content, start_line=offset)
-    if truncated:
-        result += f"\n\n（文件共 {total} 行，还有 {total - end} 行未显示。用 offset={end + 1} 继续读取）"
-    return result
-
-
 def read_file(
-    ctx: RunContext[AgentDeps], path: str, offset: int = 1, limit: int | None = None
+    ctx: RunContext[AgentDeps], path: str, offset: int = 1, limit: int | None = None,
 ) -> str | BinaryContent:
-    """
-    读取文件内容，输出带行号（类似 cat -n 格式）。
-    这个工具可以读取图片（png/jpg/gif/webp）。图片文件会以图像形式呈现给你，因为你是多模态模型。
-    你会经常被要求查看截图。只要用户给出截图的路径，一律用这个工具去查看。
-    大文件请用 offset 和 limit 分段读取，不必一次读完。
-    后续用 edit_file 编辑时，old_string 和 new_string 里不要包含行号前缀。
+    """读取 UTF-8 文本或 PNG、JPEG、GIF、WebP 图片。
+
+    用户给出截图路径时用此工具查看。图片整张返回，忽略行范围，不登记为已读文本。
+    文本返回带行号的内容。编辑时请去掉行号和分隔制表符。
 
     Args:
-        path: 要读取的文件的绝对路径
-        offset: 从第几行开始读，从 1 算起（默认 1 = 文件开头）
-        limit: 读多少行；不传则最多读 DEFAULT_MAX_LINES 行
+        path: 文件路径。
+        offset: 起始行号，从 1 开始。
+        limit: 本次最多读取的行数，省略时最多 2000 行。
     """
-    if is_private_file(path):
-        raise ModelRetry("禁止读取本地密钥和凭据文件")
-    # 图片单独一条路：不切行、不加行号、不登记，直接把字节交出去
     if images.is_image(path):
         try:
             return images.load_image(path)
         except FileNotFoundError:
-            raise ModelRetry(f"图片 {path} 不存在，请确认路径")
-        except OSError as e:
-            return f"错误：无法读取图片 {path}：{e}"
+            raise ModelRetry(f"图片 {path} 不存在，请确认路径或换一个文件")
+        except (OSError, ValueError) as exc:
+            return f"错误：无法读取图片 {path} ({exc})"
 
-    # 1. 去重：readFileState 里有记录、来自 read_file（offset 非 None）、同范围、同 mtime → 跳过
-    state = ctx.deps.read_file_state
-    record = state.get(path)
-    if record is not None and record.get("offset") is not None:
-        if record["offset"] == offset and record["limit"] == limit:
-            try:
-                if os.path.getmtime(path) <= record["timestamp"]:
-                    return "文件内容没有变化，请参考上次 read_file 的结果，不必重复读取"
-            except FileNotFoundError:
-                pass
-
-    # 2. 读取 + 登记都交给 read_and_register，异常在这里转成 ModelRetry 反馈给模型
+    if offset < 1 or (limit is not None and limit < 1):
+        raise ModelRetry("offset 和 limit 必须为正整数，第一行的 offset 为 1")
     try:
-        return read_and_register(state, path, offset, limit)
+        return read_and_register(
+            ctx.deps.read_file_state, path, offset, limit, skip_unchanged=True,
+            job_registry=getattr(ctx.deps, "job_registry", None),
+        )
     except FileNotFoundError:
         raise ModelRetry(f"文件 {path} 不存在，请确认路径或换一个文件")
-    except PermissionError:
+    except (IsADirectoryError, PermissionError) as e:
+        if isinstance(e, IsADirectoryError) or Path(path).is_dir():
+            raise ModelRetry(f"{path} 是一个目录，请指定目录下的具体文件")
         raise ModelRetry(f"没有权限读取 {path}，请换一个可读的文件")
-    except IsADirectoryError:
-        raise ModelRetry(f"{path} 是一个目录，请指定目录下的具体文件")
     except UnicodeDecodeError:
-        return f"错误：{path} 不是文本文件，无法读取"
+        return f"错误：无法按 UTF-8 文本读取 {path}"
 
 
-def edit_file(ctx: RunContext[AgentDeps], path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
-    """
-    在文件里精确替换字符串，只传改动的片段，省 token。
-    编辑前必须先用 read_file 读取文件，否则会报错。
-    修改已有文件时优先用 edit_file 而不是 write_file。
-    old_string 必须在文件里唯一匹配；多处匹配时补充上下文使其唯一，或传 replace_all=true 全部替换。
-    old_string 和 new_string 不要包含 read_file 输出的行号前缀。
-
-    Args:
-        path: 要编辑的文件路径
-        old_string: 要被替换掉的原文片段，必须和文件里的内容逐字符一致（不含行号前缀）
-        new_string: 替换后的新内容
-        replace_all: 是否替换所有匹配项，默认只替换唯一的一处
-    """
-    if is_private_file(path):
-        raise ModelRetry("禁止修改本地密钥和凭据文件")
-    # 1. 空操作：换了个寂寞，直接打回
-    if old_string == new_string:
-        raise ModelRetry("old_string 和 new_string 完全相同，这次编辑没有任何改动")
-
-    # 2. 先读后写：没在 readFileState 里登记过，说明还没读就想改，打回让它先读
-    state = ctx.deps.read_file_state
+def read_and_register(
+    state: ReadFileState, path: str, offset: int = 1, limit: int | None = None,
+    *, skip_unchanged: bool = False, job_registry: JobRegistry | None = None,
+) -> str:
+    """工具读取和 @ 引用共用版本校验、分段与登记。显式 @ 每次都附上本轮的正文。"""
+    raw, version = read_versioned(path)
     record = state.get(path)
-    if record is None:
-        raise ModelRetry(f"还没读过 {path}，请先用 read_file 读取它，再基于真实内容编辑")
+    if skip_unchanged and record and record["offset"] == offset and record["limit"] == limit:
+        if state.matches(record, version):
+            return "文件内容没有变化，请参考上次 read_file 的结果，不必重复读取"
 
-    # 3. mtime 防覆盖：读完之后文件又被改过，基于旧内容改会覆盖掉别人的改动，打回重读
-    try:
-        current_mtime = os.path.getmtime(path)
-    except FileNotFoundError:
-        raise ModelRetry(f"{path} 已不存在，无法编辑")
-    if current_mtime > record["timestamp"]:
-        raise ModelRetry(f"{path} 在你读取之后被改动过，请重新 read_file 拿到最新内容再编辑")
-
-    # 4. 唯一性检查：在读取时登记的内容快照里数 old_string 出现几次。找不到没法改；多处又没开 replace_all 改哪处会有歧义
-    snapshot = record["content"]
-    count = snapshot.count(old_string)
-    if count == 0:
-        raise ModelRetry("old_string 在文件里找不到，请对照 read_file 的输出确认原文")
-    if count > 1 and not replace_all:
-        raise ModelRetry(
-            f"old_string 在文件里出现了 {count} 次，请补充上下文让它唯一，或传 replace_all=true 全部替换"
+    # 命令日志可能使用系统编码，读取时不把它登记成可编辑的 UTF-8 项目文件。
+    is_job_log = job_registry is not None and job_registry.owns_log(path)
+    text = decode_log(raw) if is_job_log else raw.decode("utf-8-sig")
+    lines = text.splitlines(keepends=True)
+    total = len(lines)
+    start = offset - 1
+    if start >= total and (total or start):
+        return f"警告：文件只有 {total} 行，但 offset 是 {offset}，没有内容可读"
+    end = start + (limit if limit is not None else DEFAULT_MAX_LINES)
+    selected = "".join(lines[start:end])
+    if not is_job_log:
+        state.record(
+            path, selected, offset, limit, version=version,
+            complete=start == 0 and end >= total, start_char=sum(map(len, lines[:start])),
         )
 
-    # 5. 校验都过了，再从磁盘读取最新内容做替换：校验和落盘之间隔着权限审批，审批期间文件可能被改，落盘以磁盘最新内容为准
-    with open(path, "r", encoding="utf-8") as f:
-        content = f.read()
-
-    # 6. 朴素的字符串替换，终端里红绿 diff 只是展示，真正写盘的是替换后的完整内容
-    if replace_all:
-        updated = content.replace(old_string, new_string)
-    else:
-        updated = content.replace(old_string, new_string, 1)
-
-    # 7. 写盘之前把改动前的内容备份进文件检查点，/rewind 才有得恢复
-    if ctx.deps.file_history:
-        ctx.deps.file_history.track_edit(path)
-
-    # 8. 整体写回磁盘，再用新内容和新 mtime 刷新登记
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(updated)
-    state.record(path, updated)
-    return f"已编辑 {path}（替换 {count if replace_all else 1} 处）"
+    result = _with_line_numbers(selected, offset)
+    if limit is None and end < total:
+        result += f"\n\n（文件共 {total} 行，还有 {total - end} 行未显示。用 offset={end + 1} 继续读取）"
+    return result
 
 
-def write_file(ctx: RunContext[AgentDeps], path: str, content: str) -> str:
-    """
-    把内容整体写入文件，已有文件会被覆盖。
-    覆盖已有文件前必须先用 read_file 读取过，否则会报错。
-    修改已有文件优先用 edit_file（只传改动片段，省 token），write_file 只用于新建文件或整体重写。
-    """
-    if is_private_file(path):
-        raise ModelRetry("禁止修改本地密钥和凭据文件")
-    # 覆盖已有文件：沿用 edit_file 那套先读后写约束，防止整体覆盖掉没读过的内容
-    state = ctx.deps.read_file_state
-    if os.path.exists(path):
-        record = state.get(path)
-        if record is None:
-            raise ModelRetry(f"{path} 已存在，覆盖前请先用 read_file 读一遍，确认不会误删内容")
-        if os.path.getmtime(path) > record["timestamp"]:
-            raise ModelRetry(f"{path} 在你读取之后被改动过，请重新 read_file 再覆盖")
-    # 写盘之前把改动前的状态备份进文件检查点
-    if ctx.deps.file_history:
-        ctx.deps.file_history.track_edit(path)
+def _checked_file(state: ReadFileState, path: str):
+    """权限检查已通过。这里独立检查本次编辑依据的文件版本。"""
+    record = state.get(path)
+    if record is None:
+        raise ModelRetry(f"还没读过 {path}，请先用 read_file 读取它再修改")
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content)
+        raw, version = read_versioned(path)
     except FileNotFoundError:
-        raise ModelRetry(f"目录不存在，无法写入 {path}，请换一个已存在的目录")
+        raise ModelRetry(f"{path} 已不存在，无法修改")
+    except (IsADirectoryError, PermissionError):
+        raise ModelRetry(f"无法读取 {path}，请确认路径和访问权限")
+    if not state.matches(record, version):
+        raise ModelRetry(f"{path} 在你读取之后被改动过，请重新 read_file 拿到最新内容再修改")
+    return record, raw, version
+
+
+def _save(deps, path, data, version, snapshot, *, complete=True, start_char=0) -> str | None:
+    """写入成功后才更新读取记录。局部编辑不会扩大已读范围。"""
+    history = getattr(deps, "file_history", None)
+    try:
+        # 两个写工具共用这个落盘入口，备份在校验通过后、真正修改前进行。
+        with history.track_edit(path, data) if history is not None else nullcontext():
+            new_version = save_versioned(path, data, version)
+    except FileExistsError:
+        raise ModelRetry(f"{path} 已被创建，请先用 read_file 读取它")
+    except FileNotFoundError:
+        raise ModelRetry(f"文件或目录不存在，无法写入 {path}，请确认路径")
     except PermissionError:
         raise ModelRetry(f"没有权限写入 {path}，请换一个可写的路径")
     except OSError as e:
         return f"错误：写入 {path} 失败 ({e})"
-    # 新写入的内容同样登记进 readFileState，后续要再改就不必重读
-    state.record(path, content)
-    return f"已写入 {path}"
+    deps.read_file_state.record(path, snapshot, version=new_version, complete=complete, start_char=start_char)
+    return None
+
+
+def edit_file(
+    ctx: RunContext[AgentDeps], path: str, old_string: str, new_string: str, replace_all: bool = False
+) -> str:
+    """对已读文件做精确替换。传原文片段，不带 read_file 的行号，保留缩进。
+
+    Args:
+        path: 要编辑的文件路径。
+        old_string: 已读到的非空原文。默认必须在整个文件中唯一。
+        new_string: 替换后的文本，传空字符串可删除原文片段。
+        replace_all: 为 true 时替换所有匹配项，需要先读到全部匹配位置。
+    """
+    if not old_string or old_string == new_string:
+        raise ModelRetry("old_string 不能为空，且新旧内容必须不同")
+    state = ctx.deps.read_file_state
+    record, raw, version = _checked_file(state, path)
+    content = raw.decode("utf-8-sig")
+    # 模型拿到的行间分隔符为 LF。把传入片段转换成文件的换行格式，未改动的部分原样保留。
+    match = re.search(r"\r\n|\r|\n", content)
+    newline = match.group() if match else "\n"
+    old = re.sub(r"\r\n|\r|\n", newline, old_string)
+    new = re.sub(r"\r\n|\r|\n", newline, new_string)
+    if old == new:
+        raise ModelRetry("新旧内容相同，这次编辑没有任何改动")
+
+    first = content.find(old)
+    if first == -1:
+        raise ModelRetry("old_string 在文件中找不到，请核对原文、空格和缩进")
+    # 两个匹配可能重叠，单看 count() 会漏掉。检查首末位置是否都在读过的范围内。
+    last = content.rfind(old)
+    if first != last and not replace_all:
+        raise ModelRetry("old_string 在文件中出现多次，请补充上下文使它唯一，或传 replace_all=true")
+    start = record["start_char"]
+    if first < start or last + len(old) > start + len(record["content"]):
+        raise ModelRetry("有匹配项位于上次读取范围之外，请用 read_file 读取包含所有待改位置的范围")
+
+    # 只替换已读片段，前后未读部分逐字保留。
+    count = record["content"].count(old)
+    snapshot = record["content"].replace(old, new)
+    updated = content[:start] + snapshot + content[start + len(record["content"]):]
+    encoding = "utf-8-sig" if raw.startswith(BOM_UTF8) else "utf-8"
+    error = _save(
+        ctx.deps, path, updated.encode(encoding), version, snapshot,
+        complete=record["complete"], start_char=start,
+    )
+    return error or f"已编辑 {path}（替换 {count} 处）"
+
+
+def write_file(ctx: RunContext[AgentDeps], path: str, content: str) -> str:
+    """新建 UTF-8 文件或整体重写。覆盖已有文件前须完整读过，局部修改优先使用 edit_file。"""
+    state = ctx.deps.read_file_state
+    version = None
+    encoding = "utf-8"
+    if Path(path).exists():
+        record, raw, version = _checked_file(state, path)
+        if not record["complete"]:
+            raise ModelRetry("只读取了文件的一部分，请从第一行用足够大的 limit 完整读取后再覆盖")
+        if raw.startswith(BOM_UTF8):
+            encoding = "utf-8-sig"
+    error = _save(ctx.deps, path, content.encode(encoding), version, content)
+    return error or f"已写入 {path}"

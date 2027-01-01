@@ -1,133 +1,173 @@
-"""
-@ 引用文件：把用户输入里的 @path 解析出来，逐个读成文件内容，伪装成一次 read_file 工具调用塞进对话历史，
-让模型以为自己已经读过这个文件，先读后写的检查也就直接放行，可以立刻编辑。
-
-用户主动引用的图片不需要伪造工具调用，直接作为附件挂在这条用户消息上。
-"""
+"""解析 @文件。文本构造配对的 read_file 消息，图片留在用户提问的原位置。"""
 import os
 import re
+import stat
 import subprocess
-import uuid
+from pathlib import Path
+from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from pydantic_ai.messages import (
-    ModelRequest,
-    ModelResponse,
-    ToolCallPart,
-    ToolReturnPart,
+    BinaryContent, ModelMessage, ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart,
 )
 
 import images
-from cherish_code.config import is_private_file
-from agent.file_state import ReadFileState
-from agent.tools import read_and_register
 
-# 匹配 @ 引用：要求 @ 前面是行首或空白，避免把 foo@bar.com 这种邮箱误判成引用
-# @ 后面跟一段路径常见字符（字母、数字、下划线、点、斜杠、反斜杠、连字符、波浪号），遇到空格或中文标点就停，不会把后面的句子也吞进来
-# 只支持纯路径 @path 的最简形态，不处理带引号路径、行号区间、@agent 等分支
-AT_MENTION_RE = re.compile(r"(?:^|\s)@([\w./~\\\-]+)")
+if TYPE_CHECKING:
+    from agent.file_state import ReadFileState
 
 
-def extract_at_mentions(text: str) -> list[str]:
-    """
-    从用户输入里抽出所有 @path，去重且保持出现顺序。
-    """
-    seen = []
-    for match in AT_MENTION_RE.finditer(text):
-        path = match.group(1)
-        if path not in seen:
-            seen.append(path)
-    return seen
-
-
-def build_mention_messages(
-    paths: list[str], state: ReadFileState
-) -> tuple[list, list, list[str]]:
-    """
-    读取每个被 @ 的路径，文本文件伪造成一对 read_file 的 tool_call + tool_return。
-    read_and_register 顺手把文件登记进 readFileState，和真正的 read_file 调用一模一样，之后 edit_file 就不会被拦。
-
-    返回历史消息、图片附件，以及图片原本的 @ 路径。
-    """
-    messages = []
-    attachments = []
-    image_paths = []
-    for path in paths:
-        abs_path = os.path.abspath(os.path.expanduser(path))
-        # 不存在的路径、目录都跳过，简化处理
-        if not os.path.isfile(abs_path) or is_private_file(abs_path):
-            continue
-
-        # 图片不进历史，收进附件列表，等下和用户这轮输入拼在一起发出去
-        if images.is_image(abs_path):
-            try:
-                attachments.append(images.load_image(abs_path))
-                image_paths.append(path)
-            except OSError:
-                continue
-            continue
-
-        try:
-            numbered = read_and_register(state, abs_path)
-        except (OSError, UnicodeDecodeError):
-            continue
-
-        # tool_call 和 tool_return 要用同一个 id 配对，模型才认得这是一次完整的调用
-        call_id = "mention_" + uuid.uuid4().hex[:8]
-        # 一条 assistant 消息，假装模型自己发起了 read_file 调用
-        messages.append(
-            ModelResponse(
-                parts=[ToolCallPart(tool_name="read_file", args={"path": abs_path}, tool_call_id=call_id)]
-            )
-        )
-        # 一条工具返回消息，内容就是带行号的文件正文，和 read_file 真跑一遍的返回完全一致
-        messages.append(
-            ModelRequest(
-                parts=[ToolReturnPart(tool_name="read_file", content=numbered, tool_call_id=call_id)]
-            )
-        )
-    return messages, attachments, image_paths
-
-
-def replace_image_mentions(text: str, image_paths: list[str], first_index: int) -> str:
-    """
-    把图片 @path 原地换成对应的内部图片占位符。
-    """
-    indexes = {path: first_index + offset for offset, path in enumerate(image_paths)}
-
-    def replace(match):
-        path = match.group(1)
-        index = indexes.get(path)
-        if index is None:
-            return match.group(0)
-        prefix = match.group(0).removesuffix(f"@{path}")
-        return f"{prefix}[Image #{index}]"
-
-    return AT_MENTION_RE.sub(replace, text)
-
-
-# 遍历目录时没有 .gitignore 可以利用，用固定黑名单跳过依赖、缓存、构建产物这些常见噪音目录
+# @ 前面只能是行首或空白，避免邮箱触发。带空格或特殊字符的路径用双引号括住。
+_PLAIN_PATH = r"(?:[a-zA-Z]:[\\/])?[\w./~\\-]+"
+AT_MENTION_RE = re.compile(
+    rf'(?<!\S)@(?:"(?P<quoted>[^"\r\n]+)"|(?P<plain>{_PLAIN_PATH})(?=$|[\s，。！？；：、,;!?)）\]】]))'
+)
 IGNORED_DIRS = {"__pycache__", "node_modules", "venv", "dist", "build", "target"}
 
 
+def format_mention_path(path: str) -> str:
+    """补全器保留用户输入的 @，只负责插入这段路径。"""
+    return path if re.fullmatch(_PLAIN_PATH, path) else f'"{path}"'
+
+
+def extract_at_mentions(text: str) -> list[str]:
+    """按出现顺序提取并去重，保留相对路径，便于提示用户。"""
+    paths = (match["quoted"] or match["plain"] for match in AT_MENTION_RE.finditer(text))
+    return list(dict.fromkeys(paths))
+
+
+def image_spans(text: str, image_files: dict[str, BinaryContent]) -> list[tuple[int, int, BinaryContent]]:
+    """只替换成功读取的 @ 引用，保留引号路径、重复引用和普通文字的先后顺序。"""
+    spans = []
+    for match in AT_MENTION_RE.finditer(text):
+        image = image_files.get(match["quoted"] or match["plain"])
+        if image is not None:
+            spans.append((match.start(), match.end(), image))
+    return spans
+
+
+def _file_messages(path: str, numbered: str, offset: int = 1, limit: int | None = None) -> list[ModelMessage]:
+    """@ 引用和压缩恢复共用同一种工具消息，每次读取用独立 ID 配对。"""
+    args: dict[str, str | int] = {"path": path}
+    if offset != 1:
+        args["offset"] = offset
+    if limit is not None:
+        args["limit"] = limit
+    call_id = "mention_" + uuid4().hex[:16]
+    call = ToolCallPart("read_file", args, tool_call_id=call_id)
+    result = ToolReturnPart("read_file", numbered, tool_call_id=call_id)
+    return [ModelResponse(parts=[call]), ModelRequest(parts=[result])]
+
+
+def build_mention_messages(
+    paths: list[str], state: "ReadFileState", *, skipped: list[str] | None = None,
+    image_files: dict[str, BinaryContent] | None = None,
+) -> list[ModelMessage]:
+    """在本地读取。仅文本登记为已读，图片按原路径放入 image_files。"""
+    # 补全只用文件名，打开输入框时不必初始化 Agent。
+    from agent.tools import read_and_register
+
+    messages = []
+    seen = set()
+    loaded_images = {}
+    for path in paths:
+        try:
+            absolute = os.path.abspath(os.path.expanduser(path))
+            key = os.path.normcase(os.path.realpath(absolute))
+            if not os.path.isfile(absolute):
+                raise FileNotFoundError(path)
+            if images.is_image(absolute):
+                if image_files is not None:
+                    if key not in loaded_images:
+                        loaded_images[key] = images.load_image(absolute)
+                    image_files[path] = loaded_images[key]
+                continue
+            if key in seen:
+                continue
+            seen.add(key)
+            numbered = read_and_register(state, absolute)
+        except (OSError, ValueError):
+            if skipped is not None:
+                skipped.append(path)
+            continue
+
+        messages.extend(_file_messages(absolute, numbered))
+    return messages
+
+
+def _suggest_file(path: str | Path) -> bool:
+    """在补全菜单里隐藏常见密钥文件和字节码，手动输入的路径仍按原样解析。"""
+    name = Path(path).name.casefold()
+    return name != ".env" and not name.startswith(".env.") and not name.endswith((".key", ".pyc"))
+
+
+def _can_restore(path: Path) -> bool:
+    """自动恢复比手动引用更保守，跳过常见私钥和重定向到其他位置的路径。"""
+    if images.is_image(path):
+        return False
+    name = path.name.casefold()
+    if not _suggest_file(path) or name.endswith((".pem", ".pfx", ".p12", ".ppk")):
+        return False
+    if name in {"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials.json"}:
+        return False
+    info = path.lstat()
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and path.resolve(strict=True) == path
+
+
+def restore_file_messages(
+    old_state: "ReadFileState", new_state: "ReadFileState", *, max_files: int, max_chars: int
+) -> list[ModelMessage]:
+    """按最近使用顺序挑选，按原顺序注入。预算计算实际返回给模型的带行号文本。"""
+    from agent.file_state import ReadFileState
+    from agent.tools import read_and_register
+
+    picked = []
+    for path in reversed(old_state.paths()):
+        if len(picked) >= max_files or max_chars <= 0:
+            break
+        try:
+            if not _can_restore(Path(path)):
+                continue
+            old = old_state.get(path, touch=False)
+            if not old:
+                continue
+            offset, limit = old["offset"], old["limit"]
+            if not old["complete"]:
+                if offset is None:
+                    continue  # 只编辑过局部快照，无法确定原始行号。
+                limit = len(old["content"].splitlines())
+            staged = ReadFileState()
+            numbered = read_and_register(staged, path, offset or 1, limit)
+            if not staged.get(path) or len(numbered) > max_chars:
+                continue  # 文件变短导致超出行范围，或当前文件太大，继续尝试较早的文件。
+        except (OSError, ValueError):
+            continue
+        picked.append((staged, _file_messages(path, numbered, offset or 1, limit)))
+        max_chars -= len(numbered)
+
+    messages = []
+    for staged, pair in reversed(picked):
+        new_state.include(staged)
+        messages.extend(pair)
+    return messages
+
+
 def list_candidate_files() -> list[str]:
-    """
-    @ 补全的候选文件列表。优先用 git ls-files（快，又自动跳过 .gitignore 的文件）；不在 git 仓库就退回遍历目录。
-    """
+    """优先列出 Git 跟踪的文件，使用 NUL 分隔保留中文和空格。无结果时遍历工作目录。"""
     try:
         result = subprocess.run(
-            ["git", "ls-files"], capture_output=True, text=True, timeout=2
+            ["git", "ls-files", "-z"], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=2,
         )
-        tracked = result.stdout.splitlines() if result.returncode == 0 else []
-        # 拿到了已跟踪文件就直接用；空列表（非 git 仓库、或文件还没 add）则退回遍历目录
-        if tracked:
-            return tracked
+        if result.returncode == 0 and result.stdout:
+            return [name for name in result.stdout.split("\0") if name and _suggest_file(name)]
     except (OSError, subprocess.SubprocessError):
         pass
 
-    # 退回遍历当前目录，跳过隐藏目录（.git、.venv 之类）和黑名单里的噪音目录
     files = []
     for root, dirs, names in os.walk("."):
         dirs[:] = [d for d in dirs if not d.startswith(".") and d not in IGNORED_DIRS]
         for name in names:
-            files.append(os.path.relpath(os.path.join(root, name)))
-    return files
+            if _suggest_file(name):
+                files.append((Path(root) / name).as_posix())
+    return sorted(files, key=str.casefold)

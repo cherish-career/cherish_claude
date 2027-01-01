@@ -1,223 +1,363 @@
-"""
-文件检查点：在每条用户输入时给被跟踪的文件记一个检查点，/rewind 就能把代码和对话回退到过去某个时间点。
-
-两个记录时机：track_edit 在工具第一次碰某个文件时，把改动前的内容备份成 v1；
-make_checkpoint 在每条用户输入时执行，给内容有变化的跟踪文件存一个新版本。
-
-回退到某个检查点时：检查点里记过的文件恢复到对应版本；检查点里没记的跟踪文件
-回退到它的 v1（被碰过之前的状态）；v1 为 None 表示「当时还不存在」，回退时删除。
-
-备份文件放在会话文件旁边的 file-history/<session_id>/ 目录；检查点元数据持久化在 checkpoints.json，
-所以 /resume 恢复会话后，过去的检查点照样能用。run_command 改动的文件不在跟踪范围内。
-"""
+"""会话级文件检查点。检查点记录版本号，文件正文按内容保存，缺失和空文件分开表示。"""
 import difflib
-import hashlib
 import json
-import os
-import shutil
+import math
+import re
+import stat
 import time
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field, replace
+from functools import wraps
+from hashlib import sha256
+from itertools import groupby
 from pathlib import Path
+from threading import RLock
 
 import session
 
 
 @dataclass
 class Checkpoint:
-    """
-    一个检查点，在用户输入进入对话历史之前建立。
-    """
-    # 检查点时刻对话历史的长度，回退对话就是截断到这个下标
+    # 下标只在所属的那一段历史内有效。未绑定存档时指向当前会话。
     history_index: int
-    # 用户输入原文，回退后回填输入框；列表展示时再截断
     prompt: str
     timestamp: float
-    # path -> 检查点时刻该文件的版本号
-    backups: dict = field(default_factory=dict)
+    backups: dict[str, int] = field(default_factory=dict)
+    archive_name: str | None = None
+    archive_digest: str | None = None
 
 
 @dataclass
 class FileChange:
-    """
-    一个文件的改动：路径、发生了什么、行数增减。
-    """
     path: str
-    # 回退计划里取 restore（恢复到目标版本）/ delete（目标版本不存在、删除）；单轮改动统计里取 create / edit / delete
     action: str
     insertions: int
     deletions: int
+    conflict: bool = False
+    # 两次预览即使行数相同，文件内容也可能已经变化。
+    current_digest: str | None = field(default=None, repr=False)
 
 
-def _count_diff(current, target) -> tuple:
-    """
-    统计从 current 回退到 target 会带来的行数增减。
-    """
-    cur = (current or b"").decode("utf-8", "replace").splitlines()
-    tgt = (target or b"").decode("utf-8", "replace").splitlines()
-    insertions = deletions = 0
-    matcher = difflib.SequenceMatcher(None, cur, tgt, autojunk=False)
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag in ("replace", "delete"):
-            deletions += i2 - i1
-        if tag in ("replace", "insert"):
-            insertions += j2 - j1
-    return insertions, deletions
+def _digest(data: bytes | None) -> str | None:
+    return None if data is None else sha256(data).hexdigest()
+
+
+def _count_diff(before: bytes | None, after: bytes | None) -> tuple[int, int]:
+    old = (before or b"").splitlines()
+    new = (after or b"").splitlines()
+    matcher = difflib.SequenceMatcher(None, old, new, autojunk=False)
+    unchanged = sum(block.size for block in matcher.get_matching_blocks())
+    return len(new) - unchanged, len(old) - unchanged
+
+
+def _locked(method):
+    """多个 Agent 的同步文件工具可在不同工作线程中执行，共享一把会话锁。"""
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return guarded
 
 
 class FileHistory:
-    """
-    会话级的文件检查点存储：版本备份放磁盘，检查点列表存 checkpoints.json。
-    """
-
     def __init__(self, session_id: str):
+        self._lock = RLock()
+        self.session_id = session_id
         self.dir = session.project_dir() / "file-history" / session_id
-        # 检查点列表，从旧到新
         self.checkpoints: list[Checkpoint] = []
-        # path -> 各版本的备份文件名列表，下标 i 对应版本 i+1；None 表示该版本文件不存在
-        self.versions: dict[str, list] = {}
+        # 第 i 个元素对应版本 i+1。None 表示该版本还没有这个文件。
+        self.versions: dict[str, list[str | None]] = {}
+        # 仅在工具成功写入或成功回退时更新。新建检查点不能把外部修改当成自己的写入。
+        self.expected: dict[str, str | None] = {}
+        # 重读并编辑过用户手改的文件后，可以回到这次手改，但不能跨过它。
+        self.external_versions: dict[str, int] = {}
         self._load()
 
-    # —— 记录 ——
+    def __deepcopy__(self, memo):
+        # 会话快照仍指向同一份磁盘记录。复制版本数据，保留共享的线程锁。
+        with self._lock:
+            clone = type(self).__new__(type(self))
+            memo[id(self)] = clone
+            memo[id(self._lock)] = self._lock
+            clone.__dict__ = deepcopy(self.__dict__, memo)
+            return clone
 
-    def track_edit(self, path: str) -> None:
-        """
-        工具写文件之前调用：第一次碰这个文件时，把改动前的内容备份成 v1。
-        """
-        path = os.path.abspath(path)
-        if path in self.versions:
-            return
-        self.versions[path] = [self._backup(path, 1)]
-        self._save()
-
-    def make_checkpoint(self, history_index: int, prompt: str) -> None:
-        """
-        在用户输入时建检查点：给内容有变化的跟踪文件各存一个新版本。
-        没有跟踪文件时也照样记检查点，回退对话要用它。
-        """
-        backups = {}
-        for path, names in self.versions.items():
-            latest = len(names)
-            if self._current(path) != self._read_version(path, latest):
-                names.append(self._backup(path, latest + 1))
-            backups[path] = len(names)
-        self.checkpoints.append(
-            Checkpoint(history_index, prompt, time.time(), backups)
+    def _internal(self, path: Path) -> bool:
+        return path.is_relative_to(self.dir.parent.parent) or path.is_relative_to(
+            Path.home() / ".my-claude-code" / "tasks"
         )
-        self._save()
 
-    # —— 回退 ——
+    @staticmethod
+    def _current(path: str) -> bytes | None:
+        target = Path(path)
+        if not target.is_absolute() or target.resolve() != target:
+            raise ValueError("跟踪路径已重定向")
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("跟踪路径已不是普通文件")
+        return target.read_bytes()
 
-    def diff_stats(self, cp: Checkpoint) -> list:
-        """
-        只读的回退执行计划：每个会被动到的文件一条 FileChange，内容没变的文件不进清单。
-        这是从当前磁盘状态回到检查点的累计差异。
-        """
-        plan = []
-        for path in self.versions:
-            target = self._content_at(cp, path)
-            current = self._current(path)
-            if target == current:
+    def _backup(self, data: bytes | None) -> str | None:
+        """相同内容只存一份。用摘要作为备份名，恢复前再校验。"""
+        name = _digest(data)
+        if name is not None:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            path = self.dir / name
+            if not path.exists():
+                session.atomic_write(path, data)
+            elif path.is_symlink() or path.read_bytes() != data:
+                raise ValueError("备份内容损坏")
+        return name
+
+    @contextmanager
+    def track_edit(self, path: str, data: bytes):
+        """在真正写入前备份 v1。工具失败时撤销此次登记，避免以后误删同名文件。"""
+        # 锁要跨过 yield，覆盖备份、版本复核、落盘和失败回滚。
+        with self._lock, self._track_edit(path, data):
+            yield
+
+    @contextmanager
+    def _track_edit(self, path: str, data: bytes):
+        target = Path(path).resolve()
+        if self._internal(target):
+            yield
+            return
+        key = str(target)
+        first = key not in self.versions
+        old = self.expected.get(key)
+        previous_barrier = self.external_versions.get(key)
+        current = self._current(key)
+        if first:
+            self.versions[key] = [self._backup(current)]
+        elif _digest(current) != old:
+            versions = self.versions[key]
+            if _digest(current) != versions[-1]:
+                versions.append(self._backup(current))
+            self.external_versions[key] = len(versions)
+        self.expected[key] = _digest(data)
+        try:
+            self._save()
+            yield
+        except BaseException:
+            if previous_barrier is None:
+                self.external_versions.pop(key, None)
+            else:
+                self.external_versions[key] = previous_barrier
+            if first:
+                del self.versions[key], self.expected[key]
+            else:
+                self.expected[key] = old
+            self._save()
+            raise
+
+    @_locked
+    def make_checkpoint(self, history_index: int, prompt: str) -> None:
+        """每条普通输入建一个检查点，内容变化时才增加版本。"""
+        backups = {}
+        for path, versions in self.versions.items():
+            try:
+                data = self._current(path)
+            except (OSError, ValueError):
+                # 文件损坏或被替换时仍允许继续对话，代码回退会再次检查。
+                backups[path] = len(versions)
                 continue
-            action = "delete" if target is None else "restore"
-            insertions, deletions = _count_diff(current, target)
-            plan.append(FileChange(path, action, insertions, deletions))
-        return plan
+            if _digest(data) != versions[-1]:
+                versions.append(self._backup(data))
+            backups[path] = len(versions)
+        self.checkpoints.append(Checkpoint(history_index, prompt, time.time(), backups))
+        try:
+            self._save()
+        except (OSError, ValueError):
+            self.checkpoints.pop()
+            raise
 
-    def turn_stats(self, cp: Checkpoint) -> list:
-        """
-        该检查点开启的那一轮对话产生的文件改动：和下一个检查点比较，
-        最新的检查点则和当前磁盘状态比较。
-        """
-        index = self.checkpoints.index(cp)
-        nxt = self.checkpoints[index + 1] if index + 1 < len(self.checkpoints) else None
+    def _content_at(self, cp: Checkpoint, path: str) -> bytes | None:
+        # 文件在检查点之后才第一次被编辑时，v1 就是这次编辑前的内容。
+        version = cp.backups.get(path, 1)
+        name = self.versions[path][version - 1]
+        if name is None:
+            return None
+        backup = self.dir / name
+        if not stat.S_ISREG(backup.lstat().st_mode):
+            raise ValueError("备份路径已变化")
+        data = backup.read_bytes()
+        if _digest(data) != name:
+            raise ValueError("文件备份校验失败")
+        return data
+
+    @_locked
+    def turn_stats(self, cp: Checkpoint) -> list[FileChange]:
+        """第一层菜单展示这一轮的变化，即两个相邻检查点之间的差异。"""
+        index = self.checkpoints.index(cp) + 1
+        nxt = self.checkpoints[index] if index < len(self.checkpoints) else None
         changes = []
         for path in self.versions:
             before = self._content_at(cp, path)
             after = self._content_at(nxt, path) if nxt else self._current(path)
-            if before == after:
-                continue
-            if before is None:
-                action = "create"
-            elif after is None:
-                action = "delete"
-            else:
-                action = "edit"
-            insertions, deletions = _count_diff(before, after)
-            changes.append(FileChange(path, action, insertions, deletions))
+            if before != after:
+                action = "create" if before is None else "delete" if after is None else "edit"
+                changes.append(FileChange(path, action, *_count_diff(before, after)))
         return changes
 
-    def rewind_files(self, cp: Checkpoint) -> list:
-        """
-        把执行计划应用到磁盘，返回实际执行的 FileChange 清单。
-        """
-        plan = self.diff_stats(cp)
-        for change in plan:
-            if change.action == "delete":
-                os.remove(change.path)
-            else:
-                # copy2 连文件权限一起从备份带回来
-                version = self._target_version(cp, change.path)
-                name = self.versions[change.path][version - 1]
-                shutil.copy2(self.dir / name, change.path)
+    @_locked
+    def diff_stats(self, cp: Checkpoint) -> list[FileChange]:
+        """第二层菜单展示从现在恢复到所选检查点的累计差异。"""
+        plan = []
+        for path in self.versions:
+            target = self._content_at(cp, path)
+            current = self._current(path)
+            if current != target:
+                digest = _digest(current)
+                crosses_external_change = cp.backups.get(path, 1) < self.external_versions.get(path, 1)
+                plan.append(FileChange(
+                    path, "delete" if target is None else "restore", *_count_diff(current, target),
+                    conflict=crosses_external_change or digest != self.expected[path], current_digest=digest,
+                ))
         return plan
 
-    def drop_from(self, cp: Checkpoint) -> None:
-        """
-        对话回退之后，从这个检查点起的所有检查点都指向已不存在的消息，整段丢弃。
-        """
-        self.checkpoints = self.checkpoints[: self.checkpoints.index(cp)]
-        self._save()
+    def _restore(self, path: str, data: bytes | None, expected: str | None) -> None:
+        """执行前再核对当前内容，保护在确认菜单停留期间被修改的文件。"""
+        target = Path(path)
+        if self._internal(target) or _digest(self._current(path)) != expected:
+            raise ValueError("文件状态已变化")
+        if data is None:
+            target.unlink()
+        elif expected is None:
+            with target.open("xb") as f:
+                f.write(data)
+        else:
+            session.atomic_write(target, data)
 
-    # —— 内部辅助 ——
-
-    def _target_version(self, cp: Checkpoint, path: str) -> int:
-        # 检查点里没记过这个文件，说明它在检查点之后才被首次改动，回退到 v1
-        return cp.backups.get(path, 1)
-
-    def _content_at(self, cp: Checkpoint, path: str):
-        # 某文件在检查点时刻的内容，None 表示当时不存在
-        return self._read_version(path, self._target_version(cp, path))
-
-    def _backup(self, path: str, version: int):
-        """
-        把文件当前内容拷进备份目录，返回备份文件名；文件不存在时返回 None。
-        """
-        if not os.path.exists(path):
-            return None
-        digest = hashlib.sha256(path.encode()).hexdigest()[:16]
-        name = f"{digest}@v{version}"
-        self.dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, self.dir / name)
-        return name
-
-    def _read_version(self, path: str, version: int):
-        # 读某个版本的备份内容；统一用 bytes，非文本文件也不出错
-        name = self.versions[path][version - 1]
-        return None if name is None else (self.dir / name).read_bytes()
-
-    def _current(self, path: str):
+    @_locked
+    def rewind_files(
+        self, cp: Checkpoint, preview: list[FileChange] | None = None,
+        *, finish: Callable[[], None] | None = None,
+    ) -> list[FileChange]:
+        """先执行已确认的文件计划，同时回退对话时由 finish 提交历史和检查点。"""
+        plan = self.diff_stats(cp)
+        if (preview is not None and plan != preview) or any(c.conflict for c in plan):
+            raise ValueError("文件有外部改动，请重新检查")
+        applied = []
         try:
-            return Path(path).read_bytes()
-        except FileNotFoundError:
-            return None
+            for change in plan:
+                path = change.path
+                current = self._current(path)
+                target = self._content_at(cp, path)
+                self._restore(path, target, change.current_digest)
+                applied.append((path, current))
+                self.expected[path] = _digest(target)
+            if finish is not None:
+                finish()
+            elif applied:
+                self._save()
+        except (OSError, ValueError):
+            # 中途写入失败时，尽量恢复已处理的文件，同样不覆盖新的外部修改。
+            for path, before in reversed(applied):
+                self._restore(path, before, self.expected[path])
+                self.expected[path] = _digest(before)
+            raise
+        return plan
 
-    # —— 持久化 ——
+    @_locked
+    def bind_archive(self, archive_name: str, archive_digest: str) -> int:
+        """压缩只绑定当前这段提问。更早的回退点继续引用原存档。"""
+        count = sum(cp.archive_name is None for cp in self.checkpoints)
+        if count:
+            self._replace_checkpoints([
+                replace(cp, archive_name=archive_name, archive_digest=archive_digest)
+                if cp.archive_name is None else cp
+                for cp in self.checkpoints
+            ])
+        return count
+
+    @_locked
+    def drop_from(self, cp: Checkpoint) -> None:
+        """丢弃所选提问及后续分支。目标存档里更早的提问已回到当前历史。"""
+        kept = self.checkpoints[:self.checkpoints.index(cp)]
+        if cp.archive_name is not None:
+            kept = [
+                replace(item, archive_name=None, archive_digest=None)
+                if item.archive_name == cp.archive_name else item
+                for item in kept
+            ]
+        self._replace_checkpoints(kept)
+
+    def _replace_checkpoints(self, checkpoints: list[Checkpoint]) -> None:
+        self._validate_checkpoints(checkpoints)
+        previous = self.checkpoints
+        self.checkpoints = checkpoints
+        try:
+            self._save()
+        except (OSError, ValueError):
+            self.checkpoints = previous
+            raise
 
     def _save(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
         data = {
-            "checkpoints": [asdict(s) for s in self.checkpoints],
+            "checkpoints": [asdict(cp) for cp in self.checkpoints],
             "versions": self.versions,
+            "expected": self.expected,
+            "external_versions": self.external_versions,
         }
-        (self.dir / "checkpoints.json").write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+        session.atomic_write(self.dir / "checkpoints.json", raw)
 
     def _load(self) -> None:
-        # 恢复会话时从 checkpoints.json 重建检查点；新会话没有这个文件，从空白开始
         path = self.dir / "checkpoints.json"
         if not path.exists():
             return
-        data = json.loads(path.read_text(encoding="utf-8"))
-        self.checkpoints = [Checkpoint(**s) for s in data["checkpoints"]]
-        self.versions = data["versions"]
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.checkpoints = [Checkpoint(**cp) for cp in data["checkpoints"]]
+            self.versions = data["versions"]
+            self.expected = data["expected"]
+            self.external_versions = data.get("external_versions", {})
+            if self.versions.keys() != self.expected.keys():
+                raise ValueError("缺少文件状态")
+            for key, names in self.versions.items():
+                if not Path(key).is_absolute() or not names or not isinstance(names, list):
+                    raise ValueError("无效的文件版本")
+                for name in [*names, self.expected[key]]:
+                    if name is not None and (len(name) != 64 or bytes.fromhex(name).hex() != name):
+                        raise ValueError("无效的备份名")
+            self._validate_versions(self.external_versions)
+            self._validate_checkpoints(self.checkpoints)
+        except (KeyError, TypeError, AttributeError, OverflowError) as exc:
+            raise ValueError("检查点元数据损坏") from exc
+
+    def _validate_checkpoints(self, checkpoints: list[Checkpoint]) -> None:
+        """按存档分段校验。这里只读元数据，缺少旧存档也能恢复会话和代码。"""
+        seen = set()
+        for name, segment in groupby(checkpoints, key=lambda cp: cp.archive_name):
+            if name is not None:
+                session.validate_archive_name(self.session_id, name)
+            if name in seen or None in seen:
+                raise ValueError("回退点的存档顺序无效")
+            seen.add(name)
+            previous = 0
+            digest = None
+            for cp in segment:
+                if name is not None and digest is None:
+                    digest = cp.archive_digest
+                    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                        raise ValueError("无效的存档校验值")
+                if (
+                    cp.archive_digest != digest or not isinstance(cp.prompt, str)
+                    or type(cp.history_index) is not int or cp.history_index < previous
+                    or not math.isfinite(cp.timestamp)
+                ):
+                    raise ValueError("无效的对话检查点")
+                previous = cp.history_index
+                self._validate_versions(cp.backups)
+
+    def _validate_versions(self, mapping: dict[str, int]) -> None:
+        for key, version in mapping.items():
+            if type(version) is not int or not 1 <= version <= len(self.versions[key]):
+                raise ValueError("无效的版本号")

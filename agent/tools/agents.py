@@ -1,11 +1,6 @@
-"""
-run_agent 工具：把任务委托给 sub agent，它作为 agent 型后台 job 走和后台命令同一个注册表。
-"""
+"""主 Agent 用这个工具委派任务。仅返回任务编号，最终报告由通知送回。"""
 from pydantic_ai import RunContext
 from pydantic_ai.exceptions import ModelRetry
-
-import fork
-import subagents
 
 from ..deps import AgentDeps
 from .shell import _background_notice
@@ -17,35 +12,42 @@ async def run_agent(
     prompt: str,
     agent_type: str = "general",
 ) -> str:
-    """
-    把任务委托给一个 sub agent，它在全新的隔离上下文里工作，只把最终报告交回给你。
-
-    sub agent 一律在后台运行：本调用会立即返回 job id，等它完成后你会收到 <task-notification> 通知，最终报告就在通知的 <result> 字段里，不要主动轮询等待。除 fork 以外，sub agent 对当前对话一无所知，prompt 要像给新同事交代任务一样写清楚：目标、必要的背景、报告里要覆盖什么。它的报告用户看不到，需要你转述要点。可用的 agent 类型见 system prompt。
-
-    agent_type 传 fork 时，派出的是你自己的分身：它继承你的完整对话上下文，prompt 写成指令即可（要做什么、范围包括什么不包括什么），不用重复交代背景。
+    """把独立子任务交给后台子 Agent。完成通知的 <result> 是最终报告，无需轮询。
 
     Args:
-        description: 任务的简短概括（3-5 个词），会显示在 job 列表里
-        prompt: 给 sub agent 的完整任务描述
-        agent_type: 使用哪种 agent 类型；传 fork 则派出继承当前完整上下文的分身
+        description: 显示在任务列表与审批菜单中的简短任务名。
+        prompt: 目标、必要背景、限制和交付要求。fork 继承主对话，只需交代指令和范围。
+        agent_type: 只读调查用 explore，方案设计用 plan，通用任务用 general。需要继承当前上下文用 fork。
     """
+    import subagents
+
+    if not prompt.strip() or not description.strip():
+        raise ModelRetry("请提供非空的任务描述和完整的子任务指令")
+    parent_deps = ctx.deps
+    registry = parent_deps.job_registry
+    if registry is None or parent_deps.subagent_job is not None:
+        return "[错误] 当前环境不能再启动子 Agent"
+
     if agent_type == "fork":
-        # ctx.messages 是主对话此刻的历史，ctx.tool_call_id 是这次调用的 id
-        job = await fork.spawn_fork(ctx.agent, ctx.messages, prompt, description, ctx.deps, tool_call_id=ctx.tool_call_id)
+        import fork
+
+        if ctx.agent is None or parent_deps.cache_safe_params is None:
+            return "[错误] 当前还没有可用的主对话请求参数"
+        job = await fork.spawn_fork(
+            ctx.agent, ctx.messages, prompt, description, parent_deps, tool_call_id=ctx.tool_call_id,
+        )
         return (
-            f"fork 已在后台开始工作，job id: {job.id}。"
-            "完成后你会收到 <task-notification> 通知，报告在 <result> 字段里。"
-            "在那之前不要读它的日志，也不要猜测它的结果。"
+            f"fork 已在后台开始工作，job id: {job.id}。完成通知将附带 <result> 报告。"
+            "在收到通知前不要读取它的日志或推测结果。"
         )
 
     atype = subagents.get_agent_type(agent_type)
     if atype is None:
         available = ", ".join(t.name for t in subagents.list_agent_types())
-        raise ModelRetry(f"agent 类型 {agent_type} 不存在，可用类型：{available}")
+        raise ModelRetry(f"未知子 Agent 类型 {agent_type}，可用类型：{available}, fork")
 
-    registry = ctx.deps.job_registry
-    job = await registry.spawn_agent(
-        description,
-        lambda job: subagents.run_subagent(atype, prompt, job, ctx.deps),
-    )
-    return _background_notice(job, f"sub agent 已在后台开始工作，job id: {job.id}，完成通知会在 <result> 字段附带它的最终报告")
+    async def run(job):
+        await subagents.run_subagent(atype, prompt, job, parent_deps)
+
+    job = await registry.spawn_agent(description, run)
+    return _background_notice(job, f"已派出子 Agent {atype.name}，完成通知将附带 <result> 报告")
